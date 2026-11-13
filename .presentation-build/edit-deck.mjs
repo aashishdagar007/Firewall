@@ -1,0 +1,18 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { PresentationFile, FileBlob } from '@oai/artifact-tool';
+const ROOT='D:/AASHISH/Projects/Firewall';
+const input=path.join(ROOT,'deliverables','Aashish_Dagar_Internship_Presentation.pptx');
+const build=path.join(ROOT,'.presentation-build');
+const p=await PresentationFile.importPptx(await FileBlob.load(input));
+const found=await p.inspect({kind:'textbox',search:'The marketing site is separate from the local firewall dashboard.',maxChars:2500});
+const rec=JSON.parse(found.ndjson.trim());
+if(rec.text!=='The marketing site is separate from the local firewall dashboard.'||rec.slideIndex!==2)throw Error('Target did not match annotation');
+p.resolve(rec.id).delete();
+const preview=await p.export({slide:p.slides.items[2],format:'png',scale:1});
+await fs.writeFile(path.join(build,'slide-03-edited.png'),new Uint8Array(await preview.arrayBuffer()));
+const draft=path.join(build,'Aashish_Dagar_Internship_Presentation_draft_v2.pptx');
+await (await PresentationFile.exportPptx(p)).save(draft);
+const re=await p.inspect({kind:'textbox',search:'The marketing site is separate from the local firewall dashboard.',maxChars:1200});
+if(re.ndjson.trim())throw Error('Deleted sentence still present');
+console.log(JSON.stringify({slideCount:p.slides.items.length,draft,deleted:rec.text}));

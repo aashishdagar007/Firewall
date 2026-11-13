@@ -1,5 +1,5 @@
 ﻿# AI/ML Model Documentation
-## NTRO SIH26145 — AI-Based Detection of Cyber Threats in Unidirectional IP Traffic
+## NTRO SIH26145 — AI-Based Detection of Cyber Threats from Network Traffic
 ### Aegis XII Firewall — Diode Threat Engine Module
 
 **Version**: 1.0.0 | **Date**: September 2026 | **Classification**: Technical Reference
@@ -9,7 +9,7 @@
 ## Table of Contents
 
 1. [System Architecture Overview](#1-system-architecture-overview)
-2. [Ingest and Passive Observation Model](#2-ingest-and-passive-observation-model)
+2. [Packet Ingest and Feature Model](#2-packet-ingest-and-feature-model)
 3. [Feature Engineering](#3-feature-engineering)
 4. [Threat Detection Modules](#4-threat-detection-modules)
 5. [Alert Schema and Confidence Scoring](#5-alert-schema-and-confidence-scoring)
@@ -25,45 +25,42 @@
 +--------------------------------------------------------------------+
 |                  PRODUCTION NETWORK (Active Traffic)               |
 +----------------------------+---------------------------------------+
-                             |  Passive Mirror / Data Diode (ONE-WAY)
-                             v  No return path -- strictly read-only
+                             |  WinDivert / NFQUEUE packet enforcement
+                             v  Rule verdicts: allow or block
 +--------------------------------------------------------------------+
-|                      MONITORING ENCLAVE                            |
+|                 FIREWALL AND THREAT ANALYTICS                      |
 |                                                                    |
-|  +--------------+    +------------------+    +------------------+  |
-|  | Packet Ingest|    |  DiodeStreamer    |    |DiodeThreatEngine |  |
-|  | (SIO_RCVALL/ |--->|  (flow tracking, |--->| (6 threat modules|  |
-|  |  WinDivert/  |    |   metadata ext.) |    |  Shannon entropy,|  |
-|  |  PCAP mirror)|    +------------------+    |  JA3, beaconing) |  |
-|  +--------------+                            +--------+---------+  |
-|                                                       |            |
+|  +----------------------+     +------------------+    +------------------+  |
+|  | Packet Enforcement   |---->|  DiodeStreamer    |--->|DiodeThreatEngine |  |
+|  | (WinDivert/NFQUEUE)  |     |  (flow tracking, |    | (6 threat modules|  |
+|  | rule engine verdicts |     |   metadata ext.) |    | entropy, JA3,    |  |
+|  +----------------------+     +------------------+    | beaconing)       |  |
+|                                                       +--------+---------+  |
+|                                                                |            |
 |  +----------------------------------------------------v----------+ |
 |  |      ChainLedger (Pillar 4) -- Tamper-Proof Alert Log        | |
 |  +--------------------------------------------------------------+ |
 |                                                                    |
 |  +--------------------------------------------------------------+ |
-|  |           API Server + Dashboard (Read-Only)                 | |
+|  |             API Server + Management Dashboard                | |
 |  +--------------------------------------------------------------+ |
 +--------------------------------------------------------------------+
 ```
 
-**Core Guarantees:**
-- Zero return path: The monitoring enclave cannot transmit back to the production network.
-- No inline blocking across the mirror: All verdicts are advisory/alert-only.
-- No payload decryption: Only unencrypted headers and metadata are parsed.
+The firewall applies allow/block verdicts in its packet enforcement path. The
+DiodeThreatEngine analyzes packet metadata and emits alerts; it does not itself
+transmit or reinject packets. The TLS metadata parser does not decrypt payloads.
 
 ---
 
-## 2. Ingest and Passive Observation Model
+## 2. Packet Ingest and Feature Model
 
-### 2.1 Passive Capture Methods
+### 2.1 Enforced Packet Sources
 
-| Platform | Mechanism | Privilege |
-|----------|-----------|-----------|
-| Windows  | SIO_RCVALL raw socket | Administrator |
-| Windows  | WinDivert (optional)  | Administrator |
-| Linux    | NFQUEUE / AF_PACKET   | root |
-| Both     | PCAP-mirrored replay  | User (file read) |
+| Platform | Mechanism | Privilege and behavior |
+|----------|-----------|------------------------|
+| Windows  | WinDivert network layer | Administrator; IPv4 rules are enforced and IPv6 is blocked pending IPv6 rule support |
+| Linux    | Netfilter NFQUEUE | root; queued packets receive firewall verdicts |
 
 ### 2.2 Flow Record Construction
 
@@ -78,7 +75,7 @@ Flow state is maintained in a hash map keyed by the 5-tuple. All updates are inc
 
 The DiodeTelemetry struct exports:
 - link_active (bool)
-- return_path_detected (bool) -- always false, physical guarantee
+- return_path_detected (bool) -- legacy analytics field; not a host-network isolation guarantee
 - flows_per_second (double)
 - mbps_ingested (double)
 - packets_analyzed (uint64_t)
@@ -370,8 +367,8 @@ Performance on held-out test splits:
 
 | Requirement | Specification | Implementation | Status |
 |-------------|--------------|----------------|--------|
-| Unidirectional Ingest | Passive mirror / data diode -- no return path | SIO_RCVALL / WinDivert / PCAP; zero outbound sockets | COMPLIANT |
-| No Active Probing | No probes, handshakes, or inline drops | Pure observer; DiodeThreatEngine never writes to network | COMPLIANT |
+| Unidirectional Ingest | Passive mirror / data diode -- no return path | This host firewall uses inline packet enforcement; it does not provide a physical data diode | NOT PROVIDED |
+| No Active Probing | No synthetic probes or handshakes | DiodeThreatEngine only analyzes metadata; separate firewall policy applies packet verdicts | COMPLIANT |
 | No Payload Decryption | Metadata only (JA3/SPLT) | TLS parser reads only ClientHello unencrypted header | COMPLIANT |
 | Streaming Near Real-Time | Bounded latency, online processing | Per-packet streaming; no batch accumulation | COMPLIANT |
 | Throughput Target | > 50,000 flows/sec | Benchmark achieves > 100,000 pkts/sec | COMPLIANT |

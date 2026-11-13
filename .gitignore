@@ -1,6 +1,12 @@
 node_modules/
 ui/node_modules/
 build/
+cmake-build-*/
+dist/
+Website/dist/
+dashboard/vendor/
+*.log
+*.token
 cmake-build-debug/
 cmake-build-release/
 .idea/

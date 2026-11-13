@@ -1,0 +1,11 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { PresentationFile, FileBlob } from '@oai/artifact-tool';
+const root='D:/AASHISH/Projects/Firewall', build=path.join(root,'.presentation-build');
+const p=await PresentationFile.importPptx(await FileBlob.load(path.join(root,'deliverables','Aashish_Dagar_Internship_Presentation.pptx')));
+const found=await p.inspect({kind:'textbox',search:'How the firewall works',maxChars:1200});
+const r=JSON.parse(found.ndjson.trim());
+p.resolve(r.id).text='Public website journey';
+const img=await p.export({slide:p.slides.items[4],format:'png',scale:1});await fs.writeFile(path.join(build,'slide-5-revised.png'),new Uint8Array(await img.arrayBuffer()));
+const draft=path.join(build,'Aashish_Dagar_Internship_Presentation_draft_v4.pptx');await(await PresentationFile.exportPptx(p)).save(draft);
+console.log(JSON.stringify({slides:p.slides.items.length,draft}));

@@ -17,7 +17,7 @@ else()
 endif()
 
 # ── Include paths ──────────────────────────────────────────────────────────
-include_directories(${CMAKE_SOURCE_DIR}/include)
+include_directories(${CMAKE_SOURCE_DIR}/backend/include)
 
 # ── AddressSanitizer (ASan) ────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
@@ -33,20 +33,20 @@ endif()
 
 # ── Source files ───────────────────────────────────────────────────────────
 set(SOURCES
-    src/main.cpp
-    src/packet.cpp
-    src/rule_engine.cpp
-    src/logger.cpp
-    src/config_parser.cpp
-    src/nfq_capture.cpp
-    src/api_server.cpp
-    src/process_monitor.cpp
-    src/dpi_engine.cpp
-    src/port_scan_detector.cpp
-    src/diode_threat_engine.cpp
-    src/diode_streamer.cpp
-    src/ipc_server.cpp
-    src/updater.cpp
+    backend/src/main.cpp
+    backend/src/packet.cpp
+    backend/src/rule_engine.cpp
+    backend/src/logger.cpp
+    backend/src/config_parser.cpp
+    backend/src/nfq_capture.cpp
+    backend/src/api_server.cpp
+    backend/src/process_monitor.cpp
+    backend/src/dpi_engine.cpp
+    backend/src/port_scan_detector.cpp
+    backend/src/diode_threat_engine.cpp
+    backend/src/diode_streamer.cpp
+    backend/src/ipc_server.cpp
+    backend/src/updater.cpp
 )
 
 # ── Executable ─────────────────────────────────────────────────────────────
@@ -95,34 +95,60 @@ if(WIN32)
     # shell32 — ShellExecuteW (open_browser in main.cpp)
     target_link_libraries(firewall PRIVATE shell32)
 
-    # MinGW static runtime (no DLL dependency in the exe)
+    # Optional static MinGW runtime. Keep the default dynamic runtime for
+    # IDE-bundled toolchains unless a self-contained executable is requested.
+    option(FIREWALL_STATIC_MINGW_RUNTIME "Link the MinGW runtime statically" OFF)
     if(MINGW)
-        target_link_options(firewall PRIVATE -static -static-libgcc -static-libstdc++)
-        message(STATUS "Toolchain: MinGW-w64 (static runtime)")
+        if(FIREWALL_STATIC_MINGW_RUNTIME)
+            target_link_options(firewall PRIVATE -static -static-libgcc -static-libstdc++)
+            message(STATUS "Toolchain: MinGW-w64 (static runtime)")
+        else()
+            message(STATUS "Toolchain: MinGW-w64 (default runtime)")
+        endif()
     endif()
 
-    # ── WinDivert (optional — enables real packet blocking on Windows) ──────
-    # Download WinDivert from https://reqrypt.org/windivert.html
-    # and place WinDivert64.dll + WinDivert.lib next to the executable,
-    # or set WINDIVERT_DIR in CMake cache to the extracted folder.
-    if(DEFINED WINDIVERT_DIR AND EXISTS "${WINDIVERT_DIR}/include/windivert.h")
-        message(STATUS "Found WinDivert at ${WINDIVERT_DIR} — real blocking enabled")
-        target_include_directories(firewall PRIVATE "${WINDIVERT_DIR}/include")
-        target_link_directories(firewall PRIVATE "${WINDIVERT_DIR}/x64")
-        target_link_libraries(firewall PRIVATE WinDivert)
-        target_compile_definitions(firewall PRIVATE HAVE_WINDIVERT)
-    else()
-        message(STATUS "WinDivert NOT found — observer mode only")
-        message(STATUS "  To enable real blocking:")
-        message(STATUS "    1. Download WinDivert from https://reqrypt.org/windivert.html")
-        message(STATUS "    2. cmake .. -DWINDIVERT_DIR=<path>")
+    # Windows capture is enforcement-only. Prefer the bundled, versioned
+    # dependency; allow an explicit override for controlled deployments.
+    if(NOT WINDIVERT_DIR)
+        set(WINDIVERT_DIR "${CMAKE_SOURCE_DIR}/third_party/WinDivert/WinDivert-2.2.2-A"
+            CACHE PATH "Directory containing the WinDivert distribution")
     endif()
+    if(NOT EXISTS "${WINDIVERT_DIR}/include/windivert.h" OR
+       NOT EXISTS "${WINDIVERT_DIR}/x64/WinDivert.dll" OR
+       NOT EXISTS "${WINDIVERT_DIR}/x64/WinDivert.lib" OR
+       NOT EXISTS "${WINDIVERT_DIR}/x64/WinDivert64.sys")
+        message(FATAL_ERROR "WinDivert is required for Windows enforcement. Set WINDIVERT_DIR to a complete x64 WinDivert distribution.")
+    endif()
+    message(STATUS "WinDivert enforcement backend: ${WINDIVERT_DIR}")
+    target_include_directories(firewall PRIVATE "${WINDIVERT_DIR}/include")
+    target_link_directories(firewall PRIVATE "${WINDIVERT_DIR}/x64")
+    target_link_libraries(firewall PRIVATE WinDivert)
+    target_compile_definitions(firewall PRIVATE HAVE_WINDIVERT)
+    foreach(WINDIVERT_RUNTIME IN ITEMS WinDivert.dll WinDivert64.sys)
+        add_custom_command(TARGET firewall POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${WINDIVERT_DIR}/x64/${WINDIVERT_RUNTIME}"
+                "$<TARGET_FILE_DIR:firewall>/${WINDIVERT_RUNTIME}"
+            VERBATIM)
+    endforeach()
 
     # Windows needs _WIN32_WINNT set (Vista+ for Winsock features used)
     target_compile_definitions(firewall PRIVATE
         _WIN32_WINNT=0x0A00   # Windows 10+ (required by httplib.h)
         _CRT_SECURE_NO_WARNINGS
     )
+
+    # Make CLion-bundled MinGW executables launchable from the build
+    # directory by placing their runtime DLLs beside the .exe files.
+    if(MINGW)
+        get_filename_component(MINGW_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        foreach(RUNTIME_DLL IN ITEMS libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll)
+            if(EXISTS "${MINGW_BIN_DIR}/${RUNTIME_DLL}")
+                configure_file("${MINGW_BIN_DIR}/${RUNTIME_DLL}"
+                               "${CMAKE_BINARY_DIR}/${RUNTIME_DLL}" COPYONLY)
+            endif()
+        endforeach()
+    endif()
 
 else()
     # ── Linux / macOS ────────────────────────────────────────────────────────
@@ -135,8 +161,7 @@ else()
         target_compile_definitions(firewall PRIVATE HAVE_NFQUEUE)
         target_link_libraries(firewall PRIVATE ${NFQ_LIB})
     else()
-        message(STATUS "libnetfilter_queue NOT found — raw socket observer mode only")
-        message(STATUS "  Install with: sudo apt install libnetfilter-queue-dev")
+        message(FATAL_ERROR "libnetfilter_queue is required for Linux enforcement. Install libnetfilter-queue-dev and reconfigure.")
     endif()
 
 endif()
@@ -144,12 +169,12 @@ endif()
 # ══════════════════════════════════════════════════════════════════════════════
 #  Build assets (config + dashboard copied next to the executable)
 # ══════════════════════════════════════════════════════════════════════════════
-file(COPY config    DESTINATION ${CMAKE_BINARY_DIR})
-file(COPY dashboard DESTINATION ${CMAKE_BINARY_DIR})
+file(COPY ${CMAKE_SOURCE_DIR}/backend/config DESTINATION ${CMAKE_BINARY_DIR})
+file(COPY ${CMAKE_SOURCE_DIR}/frontend/dashboard DESTINATION ${CMAKE_BINARY_DIR})
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)
 # Phase 2: cloud control plane bootstrap config
-if(EXISTS "${CMAKE_SOURCE_DIR}/config/cloud_config.json")
-    file(COPY "${CMAKE_SOURCE_DIR}/config/cloud_config.json"
+if(EXISTS "${CMAKE_SOURCE_DIR}/backend/config/cloud_config.json")
+    file(COPY "${CMAKE_SOURCE_DIR}/backend/config/cloud_config.json"
          DESTINATION "${CMAKE_BINARY_DIR}/config")
 endif()
 
@@ -157,25 +182,26 @@ endif()
 #  Testing
 # ══════════════════════════════════════════════════════════════════════════════
 enable_testing()
-add_executable(test_engine tests/test_engine.cpp src/packet.cpp src/rule_engine.cpp src/dpi_engine.cpp src/port_scan_detector.cpp src/diode_threat_engine.cpp src/diode_streamer.cpp)
+add_executable(test_engine backend/tests/test_engine.cpp backend/src/packet.cpp backend/src/rule_engine.cpp backend/src/dpi_engine.cpp backend/src/port_scan_detector.cpp backend/src/diode_threat_engine.cpp backend/src/diode_streamer.cpp)
 if(WIN32)
     target_link_libraries(test_engine PRIVATE ws2_32)
 endif()
-target_include_directories(test_engine PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_engine PRIVATE ${CMAKE_SOURCE_DIR}/backend/include)
 target_link_libraries(test_engine PRIVATE Threads::Threads)
 add_test(NAME rule_engine_test COMMAND test_engine)
 
 # ── Diode Threat Detection Unit Tests ──────────────────────────────────────
 add_executable(test_threat_detection
-    tests/test_threat_detection.cpp
-    src/packet.cpp
-    src/diode_threat_engine.cpp
-    src/diode_streamer.cpp
+    backend/tests/test_threat_detection.cpp
+    backend/src/packet.cpp
+    backend/src/diode_threat_engine.cpp
+    backend/src/diode_streamer.cpp
 )
+target_compile_definitions(test_threat_detection PRIVATE FW_ENABLE_TEST_JA3_SIGNATURE)
 if(WIN32)
     target_link_libraries(test_threat_detection PRIVATE ws2_32)
 endif()
-target_include_directories(test_threat_detection PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_threat_detection PRIVATE ${CMAKE_SOURCE_DIR}/backend/include)
 target_link_libraries(test_threat_detection PRIVATE Threads::Threads)
 add_test(NAME threat_detection_test COMMAND test_threat_detection)
 set_tests_properties(threat_detection_test PROPERTIES
@@ -185,18 +211,22 @@ set_tests_properties(threat_detection_test PROPERTIES
 
 # ── Security & Hardening Unit Tests ────────────────────────────────────────
 add_executable(test_security
-    tests/test_security.cpp
-    src/packet.cpp
-    src/rule_engine.cpp
-    src/config_parser.cpp
-    src/logger.cpp
-    src/ipc_server.cpp
-    src/updater.cpp
+    backend/tests/test_security.cpp
+    backend/src/packet.cpp
+    backend/src/rule_engine.cpp
+    backend/src/dpi_engine.cpp
+    backend/src/port_scan_detector.cpp
+    backend/src/diode_threat_engine.cpp
+    backend/src/diode_streamer.cpp
+    backend/src/config_parser.cpp
+    backend/src/logger.cpp
+    backend/src/ipc_server.cpp
+    backend/src/updater.cpp
 )
 if(WIN32)
     target_link_libraries(test_security PRIVATE ws2_32 advapi32 crypt32 winhttp psapi)
 endif()
-target_include_directories(test_security PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_security PRIVATE ${CMAKE_SOURCE_DIR}/backend/include)
 target_link_libraries(test_security PRIVATE Threads::Threads)
 add_test(NAME security_hardening_test COMMAND test_security)
 
@@ -216,8 +246,8 @@ message(STATUS "    Pillar 3 ─ Cloud Control Plane client")
 message(STATUS "    Pillar 4 ─ Tamper-Proof Hash-Chain Ledger")
 message(STATUS "    Crypto   ─ SHA-256 (header-only, zero deps)")
 if(WIN32)
-    message(STATUS "  Windows    : Observer mode (ws2_32)")
-    message(STATUS "  Blocking   : WinDivert (set WINDIVERT_DIR to enable)")
+    message(STATUS "  Windows    : WinDivert IPv4 enforcement (IPv6 blocked until supported)")
+    message(STATUS "  Linux      : Netfilter NFQUEUE enforcement")
     message(STATUS "")
     message(STATUS "  Run as Administrator in PowerShell:")
     message(STATUS "    cd cmake-build-debug")
