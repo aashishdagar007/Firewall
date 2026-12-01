@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // ──────────────────────────────────────────────────────────────────────────────
 //  win_packet.hpp  –  Windows-native IP/TCP/UDP/ICMP header structs
@@ -11,7 +11,7 @@
 
 #ifdef _WIN32
 
-#include "platform.hpp"   // pulls in winsock2.h / windows.h
+#include "platform.hpp"
 #include <cstdint>
 
 #pragma pack(push, 1)

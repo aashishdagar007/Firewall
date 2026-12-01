@@ -1,8 +1,16 @@
-#include "nfq_capture.hpp"
+﻿#include "nfq_capture.hpp"
 #include "packet.hpp"
 #include "platform.hpp"
+#include "correlation_engine.hpp"
+#include "local_graph_store.hpp"
 
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
 #ifndef _WIN32
+========
+#ifdef _WIN32
+#include "win_packet.hpp"
+#else
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
@@ -11,7 +19,11 @@
 #endif
 
 #include <chrono>
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
 #include <algorithm>
+========
+#include <cstdio>
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
 #include <ctime>
 #include <iomanip>
 #include <iostream>
@@ -21,26 +33,87 @@
 #ifdef HAVE_NFQUEUE
 #include <libnetfilter_queue/libnetfilter_queue.h>
 #include <linux/netfilter.h>
+#include <net/if.h>
 #endif
 
 // ──────────────────────────────────────────────────────────────
 //  nfq_capture.cpp  –  cross-platform enforcement backends
 //
 //  Mode selection:
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
 //    Linux  + HAVE_NFQUEUE  → Kernel packet enforcement via NFQUEUE
 //    Windows + HAVE_WINDIVERT → IPv4 packet enforcement via WinDivert
+========
+//    Linux  + HAVE_NFQUEUE  → Real kernel-level packet blocking via NFQUEUE
+//    Linux  (no NFQ)        → Startup failure (v1 requires enforcement)
+//    Windows                → Raw socket observer via Winsock2
+//                             (Upgrade: use WinDivert for real blocking)
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
 // ──────────────────────────────────────────────────────────────
 
 namespace fw {
 
 static constexpr int BUFSIZE = 65535;
 
+#if defined(__linux__)
+static bool verify_managed_nft_guard() {
+  FILE* nft = popen("/usr/sbin/nft list table inet aegisxii 2>/dev/null", "r");
+  if (!nft) return false;
+
+  std::string rules;
+  char buffer[512];
+  while (std::fgets(buffer, sizeof(buffer), nft)) rules += buffer;
+  const int status = pclose(nft);
+  if (status != 0) return false;
+
+  const auto chain_has_guard = [&rules](const char* name,
+                                        const char* loopback_selector) {
+    const std::string chain_marker = std::string("chain ") + name + " {";
+    const size_t start = rules.find(chain_marker);
+    if (start == std::string::npos) return false;
+    const size_t end = rules.find('}', start);
+    if (end == std::string::npos) return false;
+    const std::string chain = rules.substr(start, end - start);
+    if (chain.find(std::string("hook ") + name) == std::string::npos ||
+        chain.find("type filter") == std::string::npos) {
+      return false;
+    }
+    bool queues_ipv4 = false;
+    bool drops_ipv6 = false;
+    bool accepts_loopback = false;
+    std::istringstream lines(chain);
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.find("meta nfproto ipv4") != std::string::npos &&
+          (line.find("queue num 0") != std::string::npos ||
+           line.find("queue to 0") != std::string::npos)) {
+        queues_ipv4 = true;
+      }
+      if (line.find("meta nfproto ipv6") != std::string::npos &&
+          line.find("drop") != std::string::npos) {
+        drops_ipv6 = true;
+      }
+      if (line.find(loopback_selector) != std::string::npos &&
+          line.find("accept") != std::string::npos) {
+        accepts_loopback = true;
+      }
+    }
+    return queues_ipv4 && drops_ipv6 && accepts_loopback;
+  };
+
+  return chain_has_guard("prerouting", "iifname \"lo\"") &&
+         chain_has_guard("output", "oifname \"lo\"");
+}
+#endif
+
 NfqCapture::NfqCapture(RuleEngine& engine, LiveStats& stats,
                        RingBuffer<PacketRecord>& ring,
                        ProcessMonitor* proc_mon,
+                       CorrelationEngine* correlation,
+                       LocalGraphStore* graph_store,
                        int queue_num)
     : engine_(engine), stats_(stats), ring_(ring),
-      proc_mon_(proc_mon), queue_num_(queue_num) {}
+      proc_mon_(proc_mon), correlation_(correlation), graph_store_(graph_store), queue_num_(queue_num) {}
 
 NfqCapture::~NfqCapture() {
   stop();
@@ -84,16 +157,42 @@ bool NfqCapture::open() {
 #endif
 #else
 #ifdef HAVE_NFQUEUE
+#ifdef __linux__
+  if (!verify_managed_nft_guard()) {
+    std::cerr << "[NFQ] Managed IPv4/IPv6 nftables guard is missing or incomplete; "
+                 "run scripts/linux-nfq-guard.sh install first\n";
+    return false;
+  }
+#endif
   // ── Linux NFQ path ────────────────────────────────────────
+  const auto fail_nfq_open = [this]() {
+    if (qh_) {
+      nfq_destroy_queue(qh_);
+      qh_ = nullptr;
+    }
+    if (h_) {
+      nfq_close(h_);
+      h_ = nullptr;
+    }
+    fd_ = -1;
+    nfq_mode_ = false;
+    return false;
+  };
+
   h_ = nfq_open();
   if (!h_) {
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
     std::cerr << "[Firewall] FATAL: nfq_open() failed; enforcement is unavailable.\n";
+========
+    std::cerr << "[NFQ] nfq_open() failed; enforcement unavailable\n";
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
     return false;
   }
   if (nfq_unbind_pf(h_, AF_INET) < 0) {
     std::cerr << "[NFQ] nfq_unbind_pf() failed\n";
   }
   if (nfq_bind_pf(h_, AF_INET) < 0) {
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
     std::cerr << "[Firewall] FATAL: nfq_bind_pf() failed.\n";
     nfq_close(h_);
     h_ = nullptr;
@@ -120,6 +219,146 @@ bool NfqCapture::open() {
                "Enforcement is unavailable.\n";
   return false;
 #endif
+========
+    std::cerr << "[NFQ] nfq_bind_pf() failed; enforcement unavailable\n";
+    return fail_nfq_open();
+  }
+  qh_ = nfq_create_queue(h_, queue_num_, &NfqCapture::nfq_callback, this);
+  if (!qh_) {
+    std::cerr << "[NFQ] nfq_create_queue() failed; enforcement unavailable\n";
+    return fail_nfq_open();
+  }
+  if (nfq_set_mode(qh_, NFQNL_COPY_PACKET, 0xFFFF) < 0) {
+    std::cerr << "[NFQ] nfq_set_mode() failed; enforcement unavailable\n";
+    return fail_nfq_open();
+  }
+  fd_ = nfq_fd(h_);
+  // Bound the blocking receive so stop() is observed even when the queue is
+  // idle. Without this timeout the loop can sleep forever in recv().
+  const timeval receive_timeout{0, 100000};
+  if (fd_ < 0 ||
+      setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout,
+                 sizeof(receive_timeout)) < 0) {
+    std::cerr << "[NFQ] Failed to configure bounded queue receive timeout\n";
+    return fail_nfq_open();
+  }
+  nfq_mode_ = true;
+  std::cout << "[NFQ] NFQUEUE mode active on queue " << queue_num_ << "\n";
+  return true;
+
+#endif // HAVE_NFQUEUE
+
+  // Linux v1 is an enforcement product. Never silently downgrade it to
+  // passive raw-socket observation when NFQUEUE is missing or unavailable.
+#ifdef __linux__
+  std::cerr << "[Capture] NFQUEUE enforcement is unavailable on this build\n";
+  return false;
+#else
+  // Windows raw sockets are explicitly observer-only.
+  return open_raw_sockets();
+#endif
+}
+
+bool NfqCapture::open_raw_sockets() {
+#ifdef _WIN32
+  // ── Step 1: Resolve primary local NIC IP ─────────────────────────────────
+  // SIO_RCVALL CANNOT be applied to a socket bound to INADDR_ANY (0.0.0.0).
+  // It MUST be bound to a specific local adapter IP address.
+  // We resolve the primary IP via gethostname → getaddrinfo.
+  SOCKADDR_IN bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_port = 0;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // fallback
+
+  char hostname[256] = {};
+  if (gethostname(hostname, sizeof(hostname)) == 0) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET; // IPv4 only
+    hints.ai_socktype = SOCK_RAW;
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(hostname, nullptr, &hints, &res) == 0 && res) {
+      // Use the first IPv4 result
+      bind_addr.sin_addr =
+          reinterpret_cast<SOCKADDR_IN *>(res->ai_addr)->sin_addr;
+      freeaddrinfo(res);
+      char ip_buf[INET_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET, &bind_addr.sin_addr, ip_buf, sizeof(ip_buf));
+      std::cout << "[Capture] Binding to local adapter IP: " << ip_buf << "\n";
+    } else {
+      std::cerr << "[Capture] getaddrinfo failed — falling back to loopback\n";
+    }
+  }
+
+  // ── Step 2: Create raw socket ─────────────────────────────────────────────
+  tcp_sock_ = socket(AF_INET, SOCK_RAW, IPPROTO_IP);
+  if (!socket_valid(tcp_sock_)) {
+    int err = last_net_error();
+    std::cerr << "[Capture] socket(AF_INET, SOCK_RAW, IPPROTO_IP) failed.\n"
+              << "          WSA error: " << err << "\n"
+              << "          >>> Run as Administrator (WSA 10013 = access "
+                 "denied) <<<\n";
+    return false;
+  }
+
+  // ── Step 3: Bind to specific local IP (required for SIO_RCVALL) ──────────
+  if (bind(tcp_sock_, reinterpret_cast<SOCKADDR *>(&bind_addr),
+           sizeof(bind_addr)) == SOCKET_ERROR) {
+    int err = last_net_error();
+    std::cerr << "[Capture] bind() failed (WSA " << err << ").\n"
+              << "          Ensure the IP is a valid local adapter address.\n";
+    close_socket(tcp_sock_);
+    tcp_sock_ = INVALID_SOCK;
+    return false;
+  }
+
+  // ── Step 4: Enable promiscuous mode (SIO_RCVALL) ──────────────────────────
+  // This captures ALL inbound IP packets on the bound adapter.
+  // Requires Administrator and a non-INADDR_ANY bind address.
+  DWORD opt = RCVALL_ON;
+  DWORD ret = 0;
+  if (WSAIoctl(tcp_sock_, SIO_RCVALL, &opt, sizeof(opt), nullptr, 0, &ret,
+               nullptr, nullptr) == SOCKET_ERROR) {
+    int err = last_net_error();
+    std::cerr << "[Capture] SIO_RCVALL failed (WSA " << err << ").\n"
+              << "          Common causes:\n"
+              << "            - Not running as Administrator (WSA 10013)\n"
+              << "            - Wi-Fi adapter may not support SIO_RCVALL\n"
+              << "              (use an Ethernet/LAN adapter instead)\n"
+              << "          See: "
+                 "https://docs.microsoft.com/en-us/windows/win32/winsock/"
+                 "sio-rcvall\n";
+    close_socket(tcp_sock_);
+    tcp_sock_ = INVALID_SOCK;
+    return false;
+  }
+
+  // Single promiscuous socket captures all IP traffic
+  udp_sock_ = INVALID_SOCK;
+  icmp_sock_ = INVALID_SOCK;
+
+  nfq_mode_ = false;
+  std::cout
+      << "[Capture] Windows raw-socket observer mode — active.\n"
+      << "[Capture] Tip: for real packet blocking, integrate WinDivert.\n";
+  return true;
+
+#else
+  // Legacy raw socket observer. Linux v1 never selects this path from open().
+  tcp_sock_ = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+  udp_sock_ = socket(AF_INET, SOCK_RAW, IPPROTO_UDP);
+  icmp_sock_ = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+
+  if (!socket_valid(tcp_sock_) || !socket_valid(udp_sock_) ||
+      !socket_valid(icmp_sock_)) {
+    std::cerr << "[Capture] Failed to open raw sockets. Run as root?\n";
+    return false;
+  }
+
+  nfq_mode_ = false;
+  std::cout << "[Capture] Raw socket observer mode (run as root; "
+               "build with HAVE_NFQUEUE for real blocking)\n";
+  return true;
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
 #endif
 }
 
@@ -132,12 +371,19 @@ void NfqCapture::run() {
 #endif
 #else
 #ifdef HAVE_NFQUEUE
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
   if (enforcement_active_) {
+========
+  if (nfq_mode_) {
+    stats_.enforcement_ready = true;
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
     static uint8_t buf[4096] __attribute__((aligned));
     while (running_) {
       int rv = recv(fd_, buf, sizeof(buf), 0);
       if (rv < 0) {
         if (errno == EINTR)
+          continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
           continue;
         if (!running_)
           break;
@@ -146,16 +392,23 @@ void NfqCapture::run() {
       }
       nfq_handle_packet(h_, reinterpret_cast<char *>(buf), rv);
     }
+    stats_.enforcement_ready = false;
     std::cout << "[Capture] Stopped.\n";
     return;
   }
 #endif
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
 #endif
+========
+  stats_.enforcement_ready = false;
+  run_raw_fallback();
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
   std::cout << "[Capture] Stopped.\n";
 }
 
 void NfqCapture::stop() {
   running_ = false;
+<<<<<<<< HEAD:backend/src/nfq_capture.cpp
 #ifdef HAVE_WINDIVERT
   if (divert_handle_ != INVALID_HANDLE_VALUE)
     WinDivertShutdown(divert_handle_, WINDIVERT_SHUTDOWN_RECV);
@@ -189,6 +442,10 @@ void NfqCapture::run_windivert() {
   }
 }
 #endif
+========
+  stats_.enforcement_ready = false;
+}
+>>>>>>>> origin/main:core/src/net/nfq_capture.cpp
 
 // ── NFQ static callback (Linux only) ─────────────────────────
 #ifdef HAVE_NFQUEUE
@@ -197,19 +454,35 @@ int NfqCapture::nfq_callback(nfq_q_handle *qh, nfgenmsg * /*nfmsg*/,
   auto *self = static_cast<NfqCapture *>(data);
   uint32_t pkt_id = 0;
   nfqnl_msg_packet_hdr *ph = nfq_get_msg_packet_hdr(nfa);
-  if (ph)
-    pkt_id = ntohl(ph->packet_id);
+  if (!ph) {
+    std::cerr << "[NFQ] Packet has no queue header; leaving it without an accept verdict\n";
+    return 0;
+  }
+  pkt_id = ntohl(ph->packet_id);
   uint8_t *payload = nullptr;
   int len = nfq_get_payload(nfa, &payload);
-  if (len < 0 || !payload)
-    return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, nullptr);
-  self->process_packet(payload, len, pkt_id);
+  if (len < 0 || !payload) {
+    self->stats_.total++;
+    self->stats_.blocked++;
+    return nfq_set_verdict(qh, pkt_id, NF_DROP, 0, nullptr);
+  }
+  const uint32_t ingress_ifindex = nfq_get_indev(nfa);
+  std::string ingress_interface;
+  if (ingress_ifindex != 0) {
+    char interface_name[IF_NAMESIZE] = {};
+    if (if_indextoname(ingress_ifindex, interface_name) != nullptr)
+      ingress_interface = interface_name;
+  }
+  self->process_packet(payload, len, pkt_id, ingress_ifindex,
+                       std::move(ingress_interface));
   return 0;
 }
 #endif
 
 // ── process_packet ────────────────────────────────────────────
-void NfqCapture::process_packet(const uint8_t *buf, int len, uint32_t pkt_id) {
+void NfqCapture::process_packet(const uint8_t *buf, int len, uint32_t pkt_id,
+                                uint32_t ingress_ifindex,
+                                std::string ingress_interface) {
   // pkt_id is only used when HAVE_NFQUEUE is defined (Linux kernel verdicts)
 #ifndef HAVE_NFQUEUE
   (void)pkt_id;
@@ -253,6 +526,9 @@ void NfqCapture::process_packet(const uint8_t *buf, int len, uint32_t pkt_id) {
 #endif
 
   // ── Process attribution (lookup before evaluation) ────────────
+  pkt.ingress_ifindex = ingress_ifindex;
+  pkt.ingress_interface = std::move(ingress_interface);
+
   if (proc_mon_) {
     // Try src_port first (outbound), then dst_port (inbound service)
     uint16_t probe_port = pkt.src_port ? pkt.src_port : pkt.dst_port;
@@ -262,29 +538,14 @@ void NfqCapture::process_packet(const uint8_t *buf, int len, uint32_t pkt_id) {
     }
   }
 
-  EvalResult result = engine_.evaluate(pkt);
-
-  // ── Update live stats ──────────────────────────────────────
-  stats_.total++;
-  stats_.bytes_total += pkt.size;
-  if (result.verdict == Action::ALLOW)
-    stats_.allowed++;
-  else
-    stats_.blocked++;
-  switch (pkt.proto) {
-  case Proto::TCP:
-    stats_.tcp++;
-    break;
-  case Proto::UDP:
-    stats_.udp++;
-    break;
-  case Proto::ICMP:
-    stats_.icmp++;
-    break;
-  default:
-    break;
+  const bool supported_by_v1 = PacketParser::is_supported_by_v1(pkt);
+  EvalResult result = supported_by_v1
+      ? engine_.evaluate(pkt)
+      : EvalResult{Action::BLOCK, nullptr};
+  if (!supported_by_v1) {
+    result.matched_rule_desc =
+        "Unsupported IPv4 protocol or fragmented traffic (blocked by v1 policy)";
   }
-
   PacketRecord rec;
   rec.info      = pkt;
   rec.result    = result;
@@ -309,21 +570,52 @@ void NfqCapture::process_packet(const uint8_t *buf, int len, uint32_t pkt_id) {
     // Override verdict if this application is explicitly administratively blocked
     // (We also have a rule engine BLOCK_PROCESS but this is a fallback for dynamic dashboard blocks)
     if (!rec.process_name.empty() && proc_mon_->is_app_blocked(rec.process_name)) {
-      result.verdict = Action::BLOCK;
-      result.matched_rule = nullptr;
+      result.verdict           = Action::BLOCK;
+      result.matched_rule      = nullptr;
+      result.matched_rule_owner.reset();
+      result.matched_rule_id   = 0;    // app-block override: no specific rule matched
+      result.matched_rule_desc = {};
       rec.result = result;
     }
   }
 
+  // Count the final verdict after administrative application blocks have
+  // been applied, so dashboard stats agree with the NFQUEUE verdict below.
+  stats_.total++;
+  stats_.bytes_total += pkt.size;
+  if (result.verdict == Action::ALLOW)
+    stats_.allowed++;
+  else
+    stats_.blocked++;
+  switch (pkt.proto) {
+  case Proto::TCP:
+    stats_.tcp++;
+    break;
+  case Proto::UDP:
+    stats_.udp++;
+    break;
+  case Proto::ICMP:
+    stats_.icmp++;
+    break;
+  default:
+    break;
+  }
+
   ring_.push(rec);
+
+  if (correlation_) correlation_->push_network_event(rec);
+  if (graph_store_) graph_store_->log_connection(rec);
+  if (callback_) {
+      callback_(rec);
+  }
 
   // ── Stdout logging (Disabled for performance) ────────────────
   // const char *vs = (result.verdict == Action::ALLOW) ? "ALLOW" : "BLOCK";
   // std::cout << rec.timestamp << "  " << vs << "  "
   //           << PacketParser::to_string(pkt);
-  // if (result.matched_rule)
-  //   std::cout << "  [rule #" << result.matched_rule->id << ": "
-  //             << result.matched_rule->description << "]";
+  // if (result.has_matched_rule())
+  //   std::cout << "  [rule #" << result.matched_rule_id << ": "
+  //             << result.matched_rule_desc << "]";
   // else
   //   std::cout << "  [default policy]";
   // std::cout << "\n";

@@ -1,17 +1,21 @@
-#pragma once
-#include "types.hpp"
-#include "port_scan_detector.hpp"
-#include <vector>
-#include <unordered_map>
-#include <mutex>
+﻿#pragma once
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <thread>
-#include <atomic>
-#include <shared_mutex>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "types.hpp"
 #include "dpi_engine.hpp"
+#include "port_scan_detector.hpp"
+#include "traffic_shaper.hpp"
 
 // ──────────────────────────────────────────────────────────────
 //  rule_engine.hpp  –  rule chain management and matching
@@ -19,16 +23,27 @@
 
 namespace fw {
 
-    // Result of evaluating a packet against the rule chain
+    // Result of evaluating a packet against the rule chain.
+    // A null matched_rule and empty description means "default policy or an
+    // established connection". Built-in anomaly rules intentionally use ID 0.
+    // Store identity by value for logging/snapshots; matched_rule_owner also
+    // keeps a dynamic rule alive for callers that need its full Rule object.
     struct EvalResult {
-        Action      verdict;
+        Action      verdict = Action::BLOCK;
         const Rule* matched_rule = nullptr;
+        uint32_t    matched_rule_id = 0;
+        std::string matched_rule_desc;
         std::shared_ptr<const Rule> matched_rule_owner{}; // keeps dynamic rules alive
 
         EvalResult() = default;
         EvalResult(Action v, const Rule* rule,
                    std::shared_ptr<const Rule> owner = {})
-            : verdict(v), matched_rule(rule), matched_rule_owner(std::move(owner)) {}
+            : verdict(v), matched_rule(rule),
+              matched_rule_id(rule ? rule->id : 0),
+              matched_rule_desc(rule ? rule->description : std::string{}),
+              matched_rule_owner(std::move(owner)) {}
+
+        bool has_matched_rule() const { return matched_rule != nullptr; }
     };
 
     // CIDR geo-block entry
@@ -126,6 +141,11 @@ namespace fw {
         // Add a rule to the END of the chain
         void add_rule(Rule r);
 
+        // Atomically replace a managed subset of rules. Evaluation sees the
+        // complete old or complete new rule/index state, never an intermediate.
+        std::vector<uint32_t> replace_rules(const std::vector<uint32_t>& remove_ids,
+                                            std::vector<Rule> replacement);
+
         // Remove a rule by its id
         bool remove_rule(uint32_t id);
 
@@ -147,12 +167,20 @@ namespace fw {
         // Cleanup stale connections from the state table
         void purge_stale_connections(std::chrono::seconds timeout = std::chrono::seconds(300));
 
-        // ── Rate Limiting ─────────────────────────────────────────────────
+        // ── Session Persistence ───────────────────────────────────────────
+        bool save_state(const std::string& filepath) const;
+        bool load_state(const std::string& filepath);
+
+        // ── Rate Limiting & QoS ───────────────────────────────────────────
         void set_rate_limit(uint32_t pps);      // set packets-per-second threshold
         uint32_t get_rate_limit() const;         // read current threshold
+        
+        TrafficShaper& get_traffic_shaper() { return traffic_shaper_; }
 
         // ── Geo-Blocking (CIDR) ───────────────────────────────────────────
         void block_cidr(uint32_t network, uint32_t mask, const std::string& label);
+        // Replace cloud-managed ranges as one snapshot, retaining local/API ranges.
+        void replace_cloud_geo_blocks(std::vector<GeoEntry> blocks);
         bool unblock_cidr(size_t index);         // remove by index
         std::vector<GeoEntry> get_geo_blocks() const;
 
@@ -189,7 +217,7 @@ namespace fw {
     private:
         std::vector<std::shared_ptr<Rule>> rules_;
         std::atomic<Action> default_policy_;
-        uint32_t          next_id_ = 1;
+        uint64_t          next_id_ = 1;
 
         // Connection Tracking Table
         std::unordered_map<ConnectionKey, ConnectionState, ConnectionKeyHash> state_table_;
@@ -198,13 +226,15 @@ namespace fw {
         std::unordered_map<uint32_t, ThreatState> threat_table_; // src_ip -> state
 
         // ── Performance: port-indexed rule lookup ─────────────────────────
-        // Maps dst_port -> index into rules_. Port 0 entries = wildcard rules.
+        // Maps exact destination ports to rules. Wildcards and port ranges are
+        // checked in wildcard_rule_indices_ so range rules cannot be skipped.
         std::unordered_multimap<uint16_t, size_t> port_index_;
-        std::vector<size_t> wildcard_rule_indices_; // rules with dst_port == 0
+        std::vector<size_t> wildcard_rule_indices_; // wildcard and ranged ports
         void rebuild_port_index();
 
         // ── Geo-Block list (sorted for binary search) ─────────────────────
         std::vector<GeoEntry> geo_blocks_;
+        std::vector<GeoEntry> cloud_geo_blocks_;
         bool is_geo_blocked(uint32_t ip) const; // internal check
 
         // ── Configurable rate limit ───────────────────────────────────────
@@ -229,15 +259,35 @@ namespace fw {
         Rule anomaly_port_zero_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "Anomaly: Traffic to/from Port 0", 0};
 
         Rule invalid_rule_{0, Action::BLOCK, Proto::TCP, Direction::ANY, 0, 0, 0, 0, "INVALID TCP State (Auto-Drop)", 0};
-        Rule hijack_rule_{0, Action::BLOCK, Proto::TCP, Direction::ANY, 0, 0, 0, 0, "Hijack Attempt (Seq Out of Window)", 0};
-        Rule dpi_rule_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "DPI: Threat signature match", 0};
-        Rule threat_rule_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "Threat Detected (Auto-Block)", 0};
-        
+        Rule threat_rule_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "Threat: Geo-Block or Blacklist Hit", 0};
+        Rule hijack_rule_{0, Action::BLOCK, Proto::TCP, Direction::ANY, 0, 0, 0, 0, "Anomaly: TCP Session Hijacking Attempt", 0};
+
+        // ── Phase 3 Hardening: New Anomaly Rules ─────────────────────────────
+        // Threat 21: DNS Zone Transfer (TCP/53 — AXFR requests)
+        Rule anomaly_dns_zone_xfer_{0, Action::BLOCK, Proto::TCP, Direction::ANY, 0, 0, 0, 0,
+            "Anomaly: DNS Zone Transfer (AXFR) Attempt via TCP/53", 0};
+        // Threat 22: SNMP Enumeration (UDP 161/162)
+        Rule anomaly_snmp_enum_{0, Action::BLOCK, Proto::UDP, Direction::ANY, 0, 0, 0, 0,
+            "Anomaly: SNMP Enumeration Attempt (UDP 161/162)", 0};
+        // Threat 23: NetBIOS/SMB Enumeration from external IPs
+        Rule anomaly_netbios_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0,
+            "Anomaly: NetBIOS Enumeration from External IP (Ports 137-139)", 0};
+        // Threat 41: LDAP Enumeration (BloodHound-style AD recon) from external IPs
+        Rule anomaly_ldap_enum_{0, Action::BLOCK, Proto::TCP, Direction::ANY, 0, 0, 0, 0,
+            "Anomaly: LDAP Enumeration from External IP (Ports 389/636/3268/3269)", 0};
+        Rule qos_drop_rule_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "QoS: Traffic Shaping Drop (Bandwidth Exceeded)", 0};
+        Rule dpi_rule_{0, Action::BLOCK, Proto::ANY, Direction::ANY, 0, 0, 0, 0, "DPI: Blocked by Deep Packet Inspection", 0};
+
+        TrafficShaper traffic_shaper_;
+
         static constexpr uint32_t MAX_PACKETS_PER_SEC = 1000;
         static constexpr std::chrono::seconds BAN_DURATION{300}; // 5 minutes
 
         mutable std::mutex state_mtx_;
         mutable std::shared_mutex rules_mtx_;
+        mutable std::shared_mutex cache_mtx_; // Protects eval_cache_ for high-concurrency read/write
+        std::unordered_map<ConnectionKey, Action, ConnectionKeyHash> eval_cache_;
+
         DpiEngine  dpi_;
         std::atomic<uint32_t> local_ip_{0};
 

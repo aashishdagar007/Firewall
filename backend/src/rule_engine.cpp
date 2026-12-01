@@ -4,6 +4,9 @@
 #include "diode_threat_engine.hpp"
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <unordered_set>
 
 // ──────────────────────────────────────────────────────────────
 //  rule_engine.cpp
@@ -47,9 +50,77 @@ std::vector<Rule> RuleEngine::rules() const {
 
 void RuleEngine::add_rule(Rule r) {
   std::unique_lock<std::shared_mutex> lock(rules_mtx_);
-  r.id = next_id_++;
+  if (next_id_ > std::numeric_limits<uint32_t>::max())
+    throw std::overflow_error("rule ID space exhausted");
+  auto normalize_range = [](uint16_t& start, uint16_t& end) {
+    if (start == 0) {
+      end = 0;
+    } else if (end == 0) {
+      end = start;
+    } else if (start > end) {
+      std::swap(start, end);
+    }
+  };
+  normalize_range(r.src_port_start, r.src_port_end);
+  normalize_range(r.dst_port_start, r.dst_port_end);
+  r.id = static_cast<uint32_t>(next_id_++);
   rules_.push_back(std::make_shared<Rule>(std::move(r)));
   rebuild_port_index();
+}
+
+std::vector<uint32_t> RuleEngine::replace_rules(
+    const std::vector<uint32_t>& remove_ids, std::vector<Rule> replacement) {
+  std::unordered_set<uint32_t> ids_to_remove(remove_ids.begin(), remove_ids.end());
+  std::unique_lock<std::shared_mutex> lock(rules_mtx_);
+
+  const auto max_id = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+  if (next_id_ > max_id || replacement.size() > max_id - next_id_ + 1)
+    throw std::overflow_error("rule ID space exhausted");
+
+  std::vector<std::shared_ptr<Rule>> next_rules;
+  next_rules.reserve(rules_.size() + replacement.size());
+  for (const auto& rule : rules_) {
+    if (ids_to_remove.find(rule->id) == ids_to_remove.end())
+      next_rules.push_back(rule);
+  }
+
+  std::vector<uint32_t> assigned_ids;
+  assigned_ids.reserve(replacement.size());
+  uint64_t next_id = next_id_;
+  auto normalize_range = [](uint16_t& start, uint16_t& end) {
+    if (start == 0) {
+      end = 0;
+    } else if (end == 0) {
+      end = start;
+    } else if (start > end) {
+      std::swap(start, end);
+    }
+  };
+  for (auto& rule : replacement) {
+    normalize_range(rule.src_port_start, rule.src_port_end);
+    normalize_range(rule.dst_port_start, rule.dst_port_end);
+    rule.id = static_cast<uint32_t>(next_id++);
+    assigned_ids.push_back(rule.id);
+    next_rules.push_back(std::make_shared<Rule>(std::move(rule)));
+  }
+
+  std::unordered_multimap<uint16_t, size_t> next_port_index;
+  std::vector<size_t> next_wildcard_indices;
+  next_port_index.reserve(next_rules.size());
+  next_wildcard_indices.reserve(next_rules.size());
+  for (size_t i = 0; i < next_rules.size(); ++i) {
+    const auto& rule = next_rules[i];
+    if (rule->dst_port_start == 0 || rule->dst_port_start != rule->dst_port_end)
+      next_wildcard_indices.push_back(i);
+    else
+      next_port_index.emplace(rule->dst_port_start, i);
+  }
+
+  rules_.swap(next_rules);
+  port_index_.swap(next_port_index);
+  wildcard_rule_indices_.swap(next_wildcard_indices);
+  next_id_ = next_id;
+  return assigned_ids;
 }
 
 bool RuleEngine::remove_rule(uint32_t id) {
@@ -79,8 +150,18 @@ EvalResult RuleEngine::evaluate(const PacketInfo &pkt) {
     tstate.ban_expires = std::chrono::steady_clock::now() + std::chrono::hours(24);
   }
 
-  // Layer 3: Land attack (src IP == dst IP)
-  if (pkt.src_ip != 0 && pkt.src_ip == pkt.dst_ip) {
+  // A loopback source is valid only when it arrived through the loopback
+  // interface.  An external packet can forge a 127/8 source and otherwise
+  // match a permissive localhost rule before the default policy is reached.
+  const bool is_loopback = (pkt.src_ip >> 24) == 127;
+  if (is_loopback && pkt.ingress_interface != "lo") {
+    anomaly_bogon_.hit_count++;
+    return {Action::BLOCK, &anomaly_bogon_};
+  }
+
+  // Loopback sockets legitimately use the same source and destination IP.
+  // Keep the Land-attack check for equal non-loopback addresses only.
+  if (pkt.src_ip != 0 && pkt.src_ip == pkt.dst_ip && !is_loopback) {
     anomaly_land_.hit_count++;
     return {Action::BLOCK, &anomaly_land_};
   }
@@ -98,7 +179,7 @@ EvalResult RuleEngine::evaluate(const PacketInfo &pkt) {
     uint8_t b1 = (pkt.src_ip >> 24) & 0xFF;
     bool is_bogon = false;
     // 0.0.0.0/8, 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved)
-    // 127.0.0.0/8 (Loopback) is allowed for local inter-process communication
+    // 127.0.0.0/8 was validated above against the NFQUEUE ingress interface.
     if (b1 == 0 || b1 == 224 || b1 == 240)
       is_bogon = true;
 
@@ -563,23 +644,32 @@ bool RuleEngine::matches(const Rule &rule, const PacketInfo &pkt) {
     return false;
 
   // Source IP  (0 = wildcard)
-  if (rule.src_ip != 0 && rule.src_ip != pkt.src_ip)
+  if (rule.src_ip != 0 &&
+      (rule.src_ip & rule.src_ip_mask) != (pkt.src_ip & rule.src_ip_mask))
     return false;
 
   // Dest IP
-  if (rule.dst_ip != 0 && rule.dst_ip != pkt.dst_ip)
+  if (rule.dst_ip != 0 &&
+      (rule.dst_ip & rule.dst_ip_mask) != (pkt.dst_ip & rule.dst_ip_mask))
     return false;
 
   // Source port (0 = wildcard)
-  if (rule.src_port != 0 && rule.src_port != pkt.src_port)
+  if (rule.src_port_start != 0 &&
+      (pkt.src_port < rule.src_port_start || pkt.src_port > rule.src_port_end))
     return false;
 
   // Dest port
-  if (rule.dst_port != 0 && rule.dst_port != pkt.dst_port)
+  if (rule.dst_port_start != 0 &&
+      (pkt.dst_port < rule.dst_port_start || pkt.dst_port > rule.dst_port_end))
     return false;
 
   // Process Name (empty = wildcard)
   if (!rule.process_name.empty() && rule.process_name != pkt.process_name)
+    return false;
+
+  // Incoming interface (empty = wildcard)
+  if (!rule.ingress_interface.empty() &&
+      rule.ingress_interface != pkt.ingress_interface)
     return false;
 
   // Direction
@@ -608,7 +698,12 @@ void RuleEngine::print_rules() const {
   std::shared_lock<std::shared_mutex> lock(rules_mtx_);
   for (const auto &rule : rules_) {
     const auto& r = *rule;
-    std::string dport = r.dst_port ? std::to_string(r.dst_port) : "*";
+    std::string dport = "*";
+    if (r.dst_port_start != 0) {
+      dport = std::to_string(r.dst_port_start);
+      if (r.dst_port_end != r.dst_port_start)
+        dport += "-" + std::to_string(r.dst_port_end);
+    }
     std::string proc = r.process_name.empty() ? "*" : r.process_name;
     std::cout << "│ " << std::setw(2) << r.id << " │ " << std::setw(6)
               << action_name(r.action) << " │ " << std::setw(4)
@@ -652,10 +747,11 @@ void RuleEngine::rebuild_port_index() {
   port_index_.clear();
   wildcard_rule_indices_.clear();
   for (size_t i = 0; i < rules_.size(); ++i) {
-    if (rules_[i]->dst_port == 0) {
+    if (rules_[i]->dst_port_start == 0 ||
+        rules_[i]->dst_port_start != rules_[i]->dst_port_end) {
       wildcard_rule_indices_.push_back(i);
     } else {
-      port_index_.emplace(rules_[i]->dst_port, i);
+      port_index_.emplace(rules_[i]->dst_port_start, i);
     }
   }
 }
@@ -668,6 +764,10 @@ bool RuleEngine::is_geo_blocked(uint32_t ip) const {
     if ((ip & g.mask) == (g.network & g.mask))
       return true;
   }
+  for (const auto& g : cloud_geo_blocks_) {
+    if ((ip & g.mask) == (g.network & g.mask))
+      return true;
+  }
   return false;
 }
 
@@ -677,17 +777,28 @@ void RuleEngine::block_cidr(uint32_t network, uint32_t mask,
   geo_blocks_.push_back({network, mask, label});
 }
 
+void RuleEngine::replace_cloud_geo_blocks(std::vector<GeoEntry> blocks) {
+  std::lock_guard<std::mutex> lock(state_mtx_);
+  cloud_geo_blocks_.swap(blocks);
+}
+
 bool RuleEngine::unblock_cidr(size_t index) {
   std::lock_guard<std::mutex> lock(state_mtx_);
-  if (index >= geo_blocks_.size())
-    return false;
-  geo_blocks_.erase(geo_blocks_.begin() + static_cast<ptrdiff_t>(index));
+  if (index < geo_blocks_.size()) {
+    geo_blocks_.erase(geo_blocks_.begin() + static_cast<ptrdiff_t>(index));
+    return true;
+  }
+  index -= geo_blocks_.size();
+  if (index >= cloud_geo_blocks_.size()) return false;
+  cloud_geo_blocks_.erase(cloud_geo_blocks_.begin() + static_cast<ptrdiff_t>(index));
   return true;
 }
 
 std::vector<GeoEntry> RuleEngine::get_geo_blocks() const {
   std::lock_guard<std::mutex> lock(state_mtx_);
-  return geo_blocks_;
+  auto blocks = geo_blocks_;
+  blocks.insert(blocks.end(), cloud_geo_blocks_.begin(), cloud_geo_blocks_.end());
+  return blocks;
 }
 
 // ── Rate Limit ───────────────────────────────────────────────

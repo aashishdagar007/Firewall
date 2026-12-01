@@ -1,4 +1,6 @@
 #include "platform.hpp"
+#include "api_auth.hpp"
+#include "nfq_capture.hpp"
 #include "config_parser.hpp"
 #include "rate_limiter.hpp"
 #include "ipc_server.hpp"
@@ -42,7 +44,7 @@ int main() {
         bool ok1 = fw::ConfigParser::parse_line("BLOCK TCP 192.168.1.50 * 443 \"Valid HTTPS Block\"", r);
         TEST_ASSERT(ok1, "ConfigParser accepted valid rule");
         TEST_ASSERT(r.action == fw::Action::BLOCK, "Rule action correctly parsed as BLOCK");
-        TEST_ASSERT(r.dst_port == 443, "Port 443 correctly parsed");
+        TEST_ASSERT(r.dst_port_start == 443 && r.dst_port_end == 443, "Port 443 correctly parsed");
 
         // Malformed IP octet (atomic rejection)
         bool ok2 = fw::ConfigParser::parse_line("BLOCK TCP 192.168.1.999 * 443 \"Bad IP\"", r);
@@ -63,6 +65,15 @@ int main() {
         // Malformed CIDR prefix
         bool ok6 = fw::ConfigParser::parse_line("ALLOW TCP 10.0.0.0/35 * 80 \"Bad CIDR\"", r);
         TEST_ASSERT(!ok6, "ConfigParser atomically rejected invalid CIDR prefix (/35)");
+
+        bool ok7 = fw::ConfigParser::parse_line("ALLOW TCP 10.0.0.0/24abc * 80 \"Bad CIDR suffix\"", r);
+        TEST_ASSERT(!ok7, "ConfigParser rejected trailing characters in CIDR prefix");
+
+        bool ok8 = fw::ConfigParser::parse_line("ALLOW ANY 127.0.0.1 * * INIFACE=lo \"Localhost only\"", r);
+        TEST_ASSERT(ok8 && r.ingress_interface == "lo", "ConfigParser parsed an incoming-interface rule scope");
+
+        bool ok9 = fw::ConfigParser::parse_line("ALLOW ANY 127.0.0.1 * * INIFACE=bad/interface \"Invalid interface\"", r);
+        TEST_ASSERT(!ok9, "ConfigParser rejected an unsafe interface name");
     }
 
     // ── Test 3: Fail-Secure Default & Configurable Toggle ───────────────
@@ -137,6 +148,36 @@ int main() {
         // When env var not set and no DPAPI blob, returns empty string (no hardcoded secret)
         std::string cred = fw::Updater::get_secure_credential("NON_EXISTENT_AEGIS_TEST_KEY");
         TEST_ASSERT(cred.empty(), "Updater never falls back to a hardcoded key");
+    }
+
+    // API token comparison and failed-auth lockout.
+    {
+        constexpr std::string_view token = "Bearer 0123456789abcdef0123456789abcdef";
+        TEST_ASSERT(fw::constant_time_equal(token, token),
+                    "API token comparator accepts an exact token");
+        TEST_ASSERT(!fw::constant_time_equal(token, "Bearer invalid"),
+                    "API token comparator rejects a mismatched token");
+
+        fw::ApiAuthenticationGuard guard;
+        for (int i = 0; i < 4; ++i) {
+            TEST_ASSERT(guard.authorize(token, "Bearer invalid") ==
+                            fw::ApiAuthenticationGuard::Result::Unauthorized,
+                        "API auth allows retry before lockout");
+        }
+        TEST_ASSERT(guard.authorize(token, token) ==
+                        fw::ApiAuthenticationGuard::Result::Authorized,
+                    "A valid API token resets failed-auth attempts");
+        for (int i = 0; i < 4; ++i) {
+            TEST_ASSERT(guard.authorize(token, "Bearer invalid") ==
+                            fw::ApiAuthenticationGuard::Result::Unauthorized,
+                        "API auth count is reset after valid authentication");
+        }
+        TEST_ASSERT(guard.authorize(token, "Bearer invalid") ==
+                        fw::ApiAuthenticationGuard::Result::LockedOut,
+                    "API authentication locks after five failed attempts");
+        TEST_ASSERT(guard.authorize(token, token) ==
+                        fw::ApiAuthenticationGuard::Result::LockedOut,
+                    "API authentication rejects valid tokens during lockout");
     }
 
     std::cout << "\n========================================\n";

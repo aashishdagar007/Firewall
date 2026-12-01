@@ -1,16 +1,25 @@
-#include "api_server.hpp"
+﻿#include "api_server.hpp"
 #include "config_parser.hpp"
 #include "packet.hpp"
 #include "platform.hpp" // cross-platform inet helpers
 #include "diode_threat_engine.hpp"
 #include "diode_streamer.hpp"
+#include "chain_ledger.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <random>
 #include <sstream>
 #include <stdexcept>
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // cpp-httplib — header-only, single include
 #include "httplib.h"
@@ -24,19 +33,81 @@
 
 namespace fw {
 
+namespace {
+bool is_loopback_address(const std::string& address) {
+  return address == "127.0.0.1" || address == "::1" ||
+         address == "localhost" || address == "::ffff:127.0.0.1";
+}
+
+bool write_api_token(const std::string& token) {
+#ifdef _WIN32
+  std::ofstream out("logs/api.token", std::ios::trunc);
+  if (!out.is_open()) return false;
+  out << token << '\n';
+  out.flush();
+  return out.good();
+#else
+  const int fd = ::open("logs/api.token", O_WRONLY | O_CREAT | O_CLOEXEC,
+                        S_IRUSR | S_IWUSR);
+  if (fd < 0) return false;
+  bool ok = (::fchmod(fd, S_IRUSR | S_IWUSR) == 0) && (::ftruncate(fd, 0) == 0);
+  const std::string contents = token + "\n";
+  size_t offset = 0;
+  while (ok && offset < contents.size()) {
+    const ssize_t written = ::write(fd, contents.data() + offset,
+                                    contents.size() - offset);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      ok = false;
+      break;
+    }
+    offset += static_cast<size_t>(written);
+  }
+  if (ok && ::fsync(fd) != 0) ok = false;
+  if (::close(fd) != 0) ok = false;
+  return ok;
+#endif
+}
+
+bool fill_secure_random(unsigned char* buffer, size_t length) {
+#ifdef _WIN32
+  return BCryptGenRandom(nullptr, buffer, static_cast<ULONG>(length),
+                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+  const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+
+  size_t offset = 0;
+  while (offset < length) {
+    const ssize_t read_count = ::read(fd, buffer + offset, length - offset);
+    if (read_count < 0 && errno == EINTR) continue;
+    if (read_count <= 0) {
+      ::close(fd);
+      return false;
+    }
+    offset += static_cast<size_t>(read_count);
+  }
+  return ::close(fd) == 0;
+#endif
+}
+}
+
 ApiServer::ApiServer(RuleEngine &engine, LiveStats &stats,
                      RingBuffer<PacketRecord> &ring, ProcessMonitor &proc_mon,
                      const std::string &dashboard_root, int port,
                      DiodeThreatEngine* diode_engine,
-                     DiodeStreamer* diode_streamer)
+                     DiodeStreamer* diode_streamer,
+                     ChainLedger* ledger)
     : engine_(engine), stats_(stats), ring_(ring), proc_mon_(proc_mon),
+      ledger_(ledger),
       dashboard_root_(dashboard_root), port_(port),
+      bind_address_(std::getenv("AEGIS_API_BIND") ? std::getenv("AEGIS_API_BIND") : "127.0.0.1"),
       diode_engine_(diode_engine), diode_streamer_(diode_streamer) {
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-  server_ = std::make_unique<httplib::SSLServer>("./backend/config/cert.pem", "./backend/config/key.pem");
+  server_ = std::make_unique<httplib::SSLServer>("./config/cert.pem", "./config/key.pem");
   if (!server_->is_valid()) {
-    std::cerr << "[API] Warning: Failed to load ./backend/config/cert.pem and key.pem for HTTPS. Please generate them.\n";
+    std::cerr << "[API] Warning: Failed to load ./config/cert.pem and key.pem for HTTPS. Please generate them.\n";
   }
 #else
   server_ = std::make_unique<httplib::Server>();
@@ -47,33 +118,37 @@ ApiServer::ApiServer(RuleEngine &engine, LiveStats &stats,
   // Ensure logs directory exists
   std::filesystem::create_directories("logs");
 
-  std::ofstream out("logs/api.token");
-  if (out.is_open()) {
-    out << api_token_ << "\n";
-    out.flush();
-    if (out.fail()) {
-      std::cerr << "[API] Warning: could not write token file properly (disk full?)\n";
-    }
+  token_file_ready_ = write_api_token(api_token_);
+  if (!token_file_ready_) {
+    std::cerr << "[API] Warning: could not securely write logs/api.token\n";
   }
 
   std::cout << "\n======================================================\n";
-  std::cout << "  API Token Generated: " << api_token_ << "\n";
-  std::cout << "  (Saved to logs/api.token)\n";
+  std::cout << "  API token generated and saved to logs/api.token\n";
   std::cout << "======================================================\n\n";
 }
 
 ApiServer::~ApiServer() { stop(); }
 
 void ApiServer::start() {
+  if (!token_file_ready_) {
+    std::cerr << "[API] Refusing to start without a securely stored API token\n";
+    return;
+  }
+  if (!is_loopback_address(bind_address_)) {
+    std::cerr << "[API] Refusing non-loopback bind; remote administration is disabled in v1\n";
+    return;
+  }
+
   setup_routes();
   running_ = true;
   thread_ = std::thread([this]() {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    std::cout << "[API] Dashboard at https://localhost:" << port_ << "\n";
+    std::cout << "[API] Dashboard at https://" << bind_address_ << ":" << port_ << "\n";
 #else
-    std::cout << "[API] Dashboard at http://localhost:" << port_ << "\n";
+    std::cout << "[API] Dashboard at http://" << bind_address_ << ":" << port_ << "\n";
 #endif
-    server_->listen("0.0.0.0", port_);
+    server_->listen(bind_address_, port_);
     running_ = false;
   });
 
@@ -98,10 +173,8 @@ void ApiServer::stop() {
 
 void ApiServer::setup_routes() {
   // CORS headers for all responses
-  auto cors = [](httplib::Response &res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  auto cors = [](httplib::Response &) {
+    // The dashboard is same-origin; no cross-origin permissions are granted.
   };
 
   // Preflight and Authorization middleware
@@ -113,19 +186,42 @@ void ApiServer::setup_routes() {
       return httplib::Server::HandlerResponse::Handled;
     }
 
-    // Protect all /api/ routes EXCEPT /api/token (used for auto-auth)
-    if (req.path.find("/api/") == 0 && req.path != "/api/token") {
+    // Every API route, including authentication helpers, requires a token.
+    if (req.path.find("/api/") == 0) {
       auto it = req.headers.find("Authorization");
-      if (it == req.headers.end() || it->second != "Bearer " + api_token_) {
+      const std::string expected = "Bearer " + api_token_;
+      const std::string_view supplied =
+          it == req.headers.end() ? std::string_view{} : std::string_view(it->second);
+      const auto auth_result = auth_guard_.authorize(expected, supplied);
+      const bool locked_out = auth_result == ApiAuthenticationGuard::Result::LockedOut;
+
+      if (auth_result != ApiAuthenticationGuard::Result::Authorized) {
         cors(res);
-        res.status = 401;
+        res.status = locked_out ? 429 : 401;
         res.set_content(
-            "{\"error\":\"Unauthorized - Invalid or missing Bearer token\"}",
+            locked_out ? "{\"error\":\"Too many failed authentication attempts\"}"
+                       : "{\"error\":\"Unauthorized - Invalid or missing Bearer token\"}",
             "application/json");
         return httplib::Server::HandlerResponse::Handled;
       }
     }
     return httplib::Server::HandlerResponse::Unhandled;
+  });
+
+  // Readiness is intentionally unauthenticated for local service monitoring.
+  // The API binds to loopback; require active enforcement and a healthy ledger.
+  server_->Get("/healthz", [this](const httplib::Request &,
+                                  httplib::Response &res) {
+    const bool ledger_ready = !ledger_ || ledger_->healthy();
+    const bool ready = stats_.enforcement_ready.load() && ledger_ready;
+    res.status = ready ? 200 : 503;
+    std::ostringstream body;
+    body << "{\"status\":\"" << (ready ? "ready" : "not_ready")
+         << "\",\"enforcement_mode\":"
+         << (stats_.enforcement_ready.load() ? "true" : "false")
+         << ",\"ledger_ready\":" << (ledger_ready ? "true" : "false")
+         << "}";
+    res.set_content(body.str(), "application/json");
   });
 
   // ── GET /api/stats ─────────────────────────────────────────
@@ -219,13 +315,6 @@ void ApiServer::setup_routes() {
                                                 httplib::Response &res) {
     cors(res);
     res.set_content(handle_allow_app(req.body), "application/json");
-  });
-
-  // ── GET /api/token — self-service token for dashboard auto-auth ──────────
-  server_->Get("/api/token", [this, cors](const httplib::Request &,
-                                          httplib::Response &res) {
-    cors(res);
-    res.set_content("{\"token\":\"" + api_token_ + "\"}", "application/json");
   });
 
   // ── GET /api/threats ─────────────────────────────────────
@@ -411,13 +500,18 @@ void ApiServer::setup_routes() {
 // ── Handler implementations ───────────────────────────────────
 
 std::string ApiServer::generate_token() {
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<> dis(0, 15);
-  const char *hex = "0123456789abcdef";
+  unsigned char random_bytes[16];
+  if (!fill_secure_random(random_bytes, sizeof(random_bytes))) {
+    throw std::runtime_error("could not obtain secure random bytes for API token");
+  }
+
+  static constexpr char hex[] = "0123456789abcdef";
   std::string token;
-  for (int i = 0; i < 32; ++i)
-    token += hex[dis(gen)];
+  token.reserve(sizeof(random_bytes) * 2);
+  for (const unsigned char byte : random_bytes) {
+    token += hex[byte >> 4];
+    token += hex[byte & 0x0f];
+  }
   return token;
 }
 
@@ -431,7 +525,10 @@ std::string ApiServer::handle_stats() const {
     << "\"udp\":" << stats_.udp.load() << ","
     << "\"icmp\":" << stats_.icmp.load() << ","
     << "\"ipv6\":" << stats_.ipv6.load() << ","
-    << "\"enforcement_mode\":true,"
+    << "\"enforcement_mode\":"
+    << (stats_.enforcement_ready.load() ? "true" : "false") << ","
+    << "\"ledger_ready\":" << ((!ledger_ || ledger_->healthy()) ? "true" : "false") << ","
+    << "\"ledger_dropped_events\":" << (ledger_ ? ledger_->dropped_events() : 0) << ","
     << "\"bytes_total\":" << stats_.bytes_total.load() << "}";
   return o.str();
 }
@@ -506,9 +603,9 @@ std::string ApiServer::handle_add_rule(const std::string &body) {
     r.proto = ConfigParser::parse_proto(proto_s);
     r.src_ip = ConfigParser::parse_ip(src_ip_s);
     r.dst_ip = ConfigParser::parse_ip(dst_ip_s);
-    r.dst_port = ConfigParser::parse_port(dst_port_s);
+    ConfigParser::parse_port_range(dst_port_s, r.dst_port_start, r.dst_port_end);
     r.description = desc.length() > 256 ? desc.substr(0, 256) : desc;
-  } catch (const std::exception &e) {
+  } catch (const std::exception &) {
     return "{\"ok\":false,\"error\":\"Invalid rule format\"}";
   }
 
@@ -637,10 +734,17 @@ std::string ApiServer::handle_allow_app(const std::string &body) {
 // ── JSON helpers ─────────────────────────────────────────────
 
 std::string ApiServer::rule_to_json(const Rule &r) {
-  auto ip_str = [](uint32_t ip) -> std::string {
-    if (ip == 0)
+  auto ip_str = [](uint32_t ip, uint32_t mask) -> std::string {
+    if (ip == 0 || mask == 0)
       return "*";
-    return ip4_to_string(ip);
+    std::string result = ip4_to_string(ip & mask);
+    if (mask != 0xFFFFFFFF) {
+      unsigned prefix = 0;
+      for (uint32_t bit = 0x80000000; bit && (mask & bit); bit >>= 1)
+        ++prefix;
+      result += "/" + std::to_string(prefix);
+    }
+    return result;
   };
 
   std::ostringstream o;
@@ -648,10 +752,12 @@ std::string ApiServer::rule_to_json(const Rule &r) {
     << "\"id\":" << r.id << ","
     << "\"action\":\"" << action_name(r.action) << "\","
     << "\"proto\":\"" << proto_name(r.proto) << "\","
-    << "\"src_ip\":\"" << ip_str(r.src_ip) << "\","
-    << "\"dst_ip\":\"" << ip_str(r.dst_ip) << "\","
-    << "\"src_port\":" << r.src_port << ","
-    << "\"dst_port\":" << r.dst_port << ","
+    << "\"src_ip\":\"" << ip_str(r.src_ip, r.src_ip_mask) << "\","
+    << "\"dst_ip\":\"" << ip_str(r.dst_ip, r.dst_ip_mask) << "\","
+    << "\"src_port\":" << r.src_port_start << ","
+    << "\"src_port_end\":" << r.src_port_end << ","
+    << "\"dst_port\":" << r.dst_port_start << ","
+    << "\"dst_port_end\":" << r.dst_port_end << ","
     << "\"process\":\"" << escape_json(r.process_name) << "\","
     << "\"hit_count\":" << r.hit_count << ","
     << "\"description\":\"" << escape_json(r.description) << "\""

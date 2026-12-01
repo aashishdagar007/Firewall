@@ -1,4 +1,4 @@
-// ──────────────────────────────────────────────────────────────────────────────
+﻿// ──────────────────────────────────────────────────────────────────────────────
 //  process_monitor.cpp
 //
 //  Windows: real implementation using iphlpapi.
@@ -11,6 +11,8 @@
 
 #include "process_monitor.hpp"
 #include "platform.hpp"
+#include "sha256.hpp"
+#include "local_graph_store.hpp"
 
 #ifdef _WIN32
 // iphlpapi must come after winsock2.h (pulled in by platform.hpp)
@@ -38,7 +40,7 @@ namespace fw {
 
 // ── Constructor / Destructor ─────────────────────────────────────────────────
 
-ProcessMonitor::ProcessMonitor() = default;
+ProcessMonitor::ProcessMonitor(LocalGraphStore* graph_store) : graph_store_(graph_store) {}
 
 ProcessMonitor::~ProcessMonitor() { stop(); }
 
@@ -142,6 +144,78 @@ bool ProcessMonitor::is_app_blocked(const std::string& exe_name) const {
   return blocked_apps_.find(exe_name) != blocked_apps_.end();
 }
 
+// ── LOLBin Detection ─────────────────────────────────────────────────────────
+
+// Curated list of Living-Off-the-Land binaries known to be abused for
+// network C2, lateral movement, and payload download/execution.
+// Sources: LOLBAS Project (https://lolbas-project.github.io/)
+bool ProcessMonitor::is_lolbin(const std::string& exe_name) {
+  // Normalize to lowercase for case-insensitive comparison
+  std::string lower = exe_name;
+  for (char& c : lower)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+  // Strip path — only compare the basename
+  auto slash = lower.rfind('\\');
+  if (slash == std::string::npos) slash = lower.rfind('/');
+  if (slash != std::string::npos) lower = lower.substr(slash + 1);
+
+  static const std::unordered_set<std::string> lolbins = {
+    // Download / execution via trusted binary
+    "certutil.exe",      // -urlcache download, -decode base64
+    "bitsadmin.exe",     // /transfer download
+    "mshta.exe",         // HTA execution, VBScript/JScript
+    "regsvr32.exe",      // scrobj.dll COM scriptlet execution
+    "rundll32.exe",      // arbitrary DLL loading
+    "installutil.exe",   // .NET assembly execution via InstallUtil
+    "cmstp.exe",         // INF file execution (UAC bypass)
+    "msiexec.exe",       // remote MSI / /q silent install
+    "wscript.exe",       // Windows Script Host execution
+    "cscript.exe",       // Console Script Host execution
+    "powershell.exe",    // Encoded commands, download cradles
+    "pwsh.exe",          // PowerShell Core
+    "cmd.exe",           // Command shell (when spawned by Office/browser)
+    "wmic.exe",          // /node: remote execution
+    "forfiles.exe",      // /c parameter code execution
+    "pcalua.exe",        // Program Compatibility Assistant LOLBin
+    "msdeploy.exe",      // Web deployment tool abuse
+    "appsyncpublishingserver.exe", // XSLT transformation execution
+    "dnscmd.exe",        // DNS server enumeration + DLL injection
+    "ieexec.exe",        // IE-based download execution
+    "extrac32.exe",      // CAB file extraction download abuse
+    "findstr.exe",       // /S file search for credential harvest
+    "gpscript.exe",      // Group Policy script execution
+  };
+
+  return lolbins.count(lower) > 0;
+}
+
+void ProcessMonitor::log_lolbin_event(const std::string& exe_name, uint32_t pid,
+                                       uint32_t dst_ip, uint16_t dst_port) {
+  std::lock_guard<std::mutex> lock(mtx_);
+
+  LolBinEvent ev;
+  auto tp = std::chrono::steady_clock::now().time_since_epoch();
+  ev.timestamp    = std::to_string(
+      std::chrono::duration_cast<std::chrono::milliseconds>(tp).count());
+  ev.pid          = pid;
+  ev.exe_name     = exe_name;
+  ev.dst_ip       = ip4_to_string(dst_ip);
+  ev.dst_port     = dst_port;
+  ev.threat_detail = "LOLBin network access: " + exe_name +
+                     " (PID " + std::to_string(pid) +
+                     ") → " + ev.dst_ip + ":" + std::to_string(dst_port);
+
+  if (lolbin_events_.size() >= MAX_LOLBIN_EVENTS)
+    lolbin_events_.pop_front();
+  lolbin_events_.push_back(std::move(ev));
+}
+
+std::vector<LolBinEvent> ProcessMonitor::get_lolbin_events() const {
+  std::lock_guard<std::mutex> lock(mtx_);
+  return std::vector<LolBinEvent>(lolbin_events_.begin(), lolbin_events_.end());
+}
+
 // ── Background poll loop ─────────────────────────────────────────────────────
 
 void ProcessMonitor::poll_loop() {
@@ -220,16 +294,131 @@ void ProcessMonitor::refresh_connections() {
   }
 }
 
+#ifdef _WIN32
+#include <winternl.h>
+typedef NTSTATUS (NTAPI *NtQueryInformationProcess_t)(
+    HANDLE ProcessHandle,
+    PROCESSINFOCLASS ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength
+);
+
+static uint32_t get_ppid(uint32_t pid) {
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe32;
+    pe32.dwSize = sizeof(PROCESSENTRY32W);
+    uint32_t ppid = 0;
+    if (Process32FirstW(hSnap, &pe32)) {
+        do {
+            if (pe32.th32ProcessID == pid) {
+                ppid = pe32.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(hSnap, &pe32));
+    }
+    CloseHandle(hSnap);
+    return ppid;
+}
+
+static std::string hash_file(const std::string& path) {
+    if (path.empty() || path == "System" || path == "Unknown") return "";
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return "";
+    SHA256 sha;
+    uint8_t buf[4096];
+    size_t bytesRead;
+    while ((bytesRead = fread(buf, 1, sizeof(buf), f)) > 0) {
+        sha.update(buf, bytesRead);
+    }
+    fclose(f);
+
+    auto digest = sha.finalize();
+    return SHA256::to_hex(digest);
+}
+
+static std::string get_cmdline(HANDLE hProc) {
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    if (!hNtdll) return "";
+    auto pNtQuery = (NtQueryInformationProcess_t)(void*)GetProcAddress(hNtdll, "NtQueryInformationProcess");
+    if (!pNtQuery) return "";
+
+    PROCESS_BASIC_INFORMATION pbi;
+    ULONG len = 0;
+    if (pNtQuery(hProc, ProcessBasicInformation, &pbi, sizeof(pbi), &len) != 0) return "";
+    
+    PEB peb;
+    SIZE_T bytesRead = 0;
+    if (!ReadProcessMemory(hProc, pbi.PebBaseAddress, &peb, sizeof(peb), &bytesRead)) return "";
+
+    RTL_USER_PROCESS_PARAMETERS upp;
+    if (!ReadProcessMemory(hProc, peb.ProcessParameters, &upp, sizeof(upp), &bytesRead)) return "";
+
+    std::wstring cmdW(upp.CommandLine.Length / 2, L'\0');
+    if (!ReadProcessMemory(hProc, upp.CommandLine.Buffer, &cmdW[0], upp.CommandLine.Length, &bytesRead)) return "";
+
+    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, cmdW.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (utf8_len <= 0) return "";
+    std::string cmdA(utf8_len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, cmdW.c_str(), -1, &cmdA[0], utf8_len, nullptr, nullptr);
+    if (!cmdA.empty() && cmdA.back() == '\0') cmdA.pop_back();
+    return cmdA;
+}
+
+struct ProcessDetails {
+    std::string exe_name;
+    std::string full_path;
+    std::string command_line;
+};
+
+static ProcessDetails resolve_details(uint32_t pid) {
+    ProcessDetails pd{"Unknown", "", ""};
+    if (pid == 0) {
+        pd.exe_name = "System";
+        return pd;
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, static_cast<DWORD>(pid));
+    if (!hProc) {
+        // Fallback with less permissions
+        hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (!hProc) return pd;
+    }
+    char path[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    if (QueryFullProcessImageNameA(hProc, 0, path, &size)) {
+        pd.full_path = path;
+        std::string full(path);
+        auto slash = full.find_last_of("\\/");
+        pd.exe_name = (slash != std::string::npos) ? full.substr(slash + 1) : full;
+    }
+    pd.command_line = get_cmdline(hProc);
+    CloseHandle(hProc);
+    return pd;
+}
+#endif
+
 void ProcessMonitor::refresh_processes() {
   std::lock_guard<std::mutex> lock(mtx_);
   for (auto &[pid, info] : procs_) {
     if (info.exe_name.empty()) {
+#ifdef _WIN32
+      ProcessDetails pd = resolve_details(pid);
+      info.exe_name = pd.exe_name;
+      info.ppid = get_ppid(pid);
+      info.image_hash = hash_file(pd.full_path);
+      info.command_line = pd.command_line;
+#else
       info.exe_name = resolve_exe(pid);
+#endif
       info.display_name = friendly_name(info.exe_name);
       info.is_browser = is_browser_exe(info.exe_name);
       // Inherit blocked status if the app is already in the blocklist
       if (blocked_apps_.find(info.exe_name) != blocked_apps_.end()) {
         info.is_blocked = true;
+      }
+      if (graph_store_) {
+          graph_store_->log_process(info);
       }
     }
     // Clear port lists — they'll be rebuilt next refresh_connections()

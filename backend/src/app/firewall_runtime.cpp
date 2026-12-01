@@ -1,4 +1,4 @@
-#include "platform.hpp"       // MUST be first — pulls in winsock2.h on Windows
+﻿#include "platform.hpp"       // MUST be first — pulls in winsock2.h on Windows
 #include "shared/messages.h"
 #include "nfq_capture.hpp"
 #include "rule_engine.hpp"
@@ -9,16 +9,16 @@
 #include "process_monitor.hpp"
 #include "window.hpp"
 #include "launch_coordinator.hpp"
-#include "engine/correlation_engine.hpp"
-#include "engine/dns_firewall.hpp"
-#include "engine/failsafe_manager.hpp"
-#include "engine/hardware_monitor.hpp"
-#include "engine/ip_dodger.hpp"
-#include "engine/mac_watchdog.hpp"
-#include "engine/vpn_manager.hpp"
-#include "engine/app_trust.hpp"
-#include "persistence/local_graph_store.hpp"
-#include "kernel/driver_comm.hpp"
+#include "correlation_engine.hpp"
+#include "dns_firewall.hpp"
+#include "failsafe_manager.hpp"
+#include "hardware_monitor.hpp"
+#include "ip_dodger.hpp"
+#include "mac_watchdog.hpp"
+#include "vpn_manager.hpp"
+#include "app_trust.hpp"
+#include "local_graph_store.hpp"
+#include "driver_comm.hpp"
 // ── Phase 2: Four Pillars ─────────────────────────────────────
 #include "sha256.hpp"          // Pillar 2+4: cryptographic primitive
 #include "bvudp.hpp"           // Pillar 2:   Batch-Verified UDP protocol

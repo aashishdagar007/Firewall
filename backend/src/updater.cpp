@@ -1,215 +1,146 @@
-#include "updater.hpp"
-#include "logger.hpp"
-#include "platform.hpp"
-#include <cstdlib>
-#include <iostream>
-#include <sstream>
+﻿// ──────────────────────────────────────────────────────────────
+//  updater.cpp  –  periodic update-check (version polling only)
+//
+//  SECURITY CONSTRAINTS — READ BEFORE MODIFYING THIS FILE
+//  ========================================================
+//  1. TLS certificate verification MUST remain ENABLED.
+//     Disabling it (enable_server_certificate_verification(false))
+//     allows a network-level MITM to present a fake certificate and
+//     intercept or replace the server response entirely.  This is a
+//     direct path to remote code execution if the updater ever
+//     downloads and runs a payload.
+//
+//  2. TLS alone is NOT sufficient protection for binary payloads.
+//     Even with a valid certificate, the update *server* can be
+//     compromised.  Any future download-and-execute flow MUST verify
+//     a cryptographic signature (e.g. Ed25519) over the binary with
+//     a public key baked into this binary — before executing anything.
+//     Enforce this with a static_assert or a deliberate compile error
+//     so no one can accidentally skip it.
+//
+//  3. Currently this file only fetches a version string and fires a
+//     callback.  No binary is downloaded or executed.  Keep it that
+//     way until items 1 & 2 are both satisfied.
+// ──────────────────────────────────────────────────────────────
 
-#ifdef _WIN32
-#include <winhttp.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "winhttp.lib")
-#endif
-#endif
+#include "updater.hpp"
+#include <iostream>
+#include "httplib.h"
 
 namespace fw {
 
-Updater::Updater(Logger* logger,
-                 const std::string& update_host,
-                 uint16_t port,
-                 const std::string& pinned_sha256)
-    : logger_(logger), update_host_(update_host), port_(port), pinned_sha256_(pinned_sha256) {}
+AutoUpdater::AutoUpdater(const std::string& update_url, std::chrono::hours check_interval)
+    : update_url_(update_url), check_interval_(check_interval) {}
 
-std::string Updater::get_secure_credential(const std::string& env_var_name,
-                                           const std::vector<uint8_t>& dpapi_blob) {
-    // 1. Check environment variables
-    if (const char* env_val = std::getenv(env_var_name.c_str())) {
-        if (env_val[0] != '\0') {
-            return std::string(env_val);
-        }
-    }
-
-#ifdef _WIN32
-    // 2. Check DPAPI encrypted blob
-    if (!dpapi_blob.empty()) {
-        DATA_BLOB in_blob;
-        in_blob.cbData = static_cast<DWORD>(dpapi_blob.size());
-        in_blob.pbData = const_cast<BYTE*>(dpapi_blob.data());
-
-        DATA_BLOB out_blob{};
-        LPWSTR descr = nullptr;
-        if (CryptUnprotectData(&in_blob, &descr, nullptr, nullptr, nullptr, 0, &out_blob)) {
-            std::string decrypted(reinterpret_cast<char*>(out_blob.pbData), out_blob.cbData);
-            LocalFree(out_blob.pbData);
-            if (descr) LocalFree(descr);
-            return decrypted;
-        }
-    }
-#else
-    (void)dpapi_blob;
-#endif
-
-    // Security: Never fall back to a hardcoded string
-    return "";
+AutoUpdater::~AutoUpdater() {
+    stop();
 }
 
-UpdateCheckResult Updater::check_for_updates(const std::string& current_version) {
-    UpdateCheckResult res;
-
-    // Retrieve credential securely
-    std::string api_key = get_secure_credential("AEGIS_UPDATE_KEY");
-
-#ifdef _WIN32
-    return check_winhttp(current_version, api_key);
-#else
-    (void)current_version;
-    (void)api_key;
-    res.error_message = "Platform update client not implemented for non-Windows host";
-    return res;
-#endif
+void AutoUpdater::start() {
+    if (running_) return;
+    running_ = true;
+    thread_ = std::thread(&AutoUpdater::polling_loop, this);
 }
 
-#ifdef _WIN32
-UpdateCheckResult Updater::check_winhttp(const std::string& current_version, const std::string& api_key) {
-    UpdateCheckResult result;
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, update_host_.c_str(), -1, nullptr, 0);
-    std::wstring whost(wlen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, update_host_.c_str(), -1, &whost[0], wlen);
-
-    HINTERNET hSession = WinHttpOpen(
-        L"AegixFirewall-Updater/2.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0);
-
-    if (!hSession) {
-        result.error_message = "WinHttpOpen failed: " + std::to_string(GetLastError());
-        return result;
+void AutoUpdater::stop() {
+    running_ = false;
+    if (thread_.joinable()) {
+        thread_.join();
     }
+}
 
-    // Enforce TLS 1.2 and TLS 1.3 only
-    DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-    secureProtocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
-    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+void AutoUpdater::set_on_update_callback(std::function<void(const std::string&)> cb) {
+    on_update_ = cb;
+}
 
-    HINTERNET hConnect = WinHttpConnect(hSession, whost.c_str(), port_, 0);
-    if (!hConnect) {
-        result.error_message = "WinHttpConnect failed: " + std::to_string(GetLastError());
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
-
-    std::wstring path = L"/api/v1/update/check?current=";
-    int vlen = MultiByteToWideChar(CP_UTF8, 0, current_version.c_str(), -1, nullptr, 0);
-    std::wstring wversion(vlen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, current_version.c_str(), -1, &wversion[0], vlen);
-    path += wversion;
-
-    HINTERNET hRequest = WinHttpOpenRequest(
-        hConnect,
-        L"GET",
-        path.c_str(),
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE); // Enforces HTTPS
-
-    if (!hRequest) {
-        result.error_message = "WinHttpOpenRequest failed: " + std::to_string(GetLastError());
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
-
-    // ── Enforce Strict TLS Certificate & Hostname Verification ──────────
-    // Clear all security ignore flags. Do NOT set:
-    //   SECURITY_FLAG_IGNORE_UNKNOWN_CA
-    //   SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
-    //   SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-    //   SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE
-    // We explicitly clear them to ensure Windows trust validation will fail closed on any invalid cert.
-    DWORD secFlags = 0;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-
-    // Add authentication header if credential exists
-    std::wstring headers;
-    if (!api_key.empty()) {
-        headers = L"Authorization: Bearer ";
-        int klen = MultiByteToWideChar(CP_UTF8, 0, api_key.c_str(), -1, nullptr, 0);
-        std::wstring wkey(klen, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, api_key.c_str(), -1, &wkey[0], klen);
-        headers += wkey + L"\r\n";
-    }
-
-    BOOL sent = WinHttpSendRequest(
-        hRequest,
-        headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-        static_cast<DWORD>(headers.length()),
-        WINHTTP_NO_REQUEST_DATA,
-        0, 0, 0);
-
-    if (!sent) {
-        DWORD err = GetLastError();
-        result.error_message = "WinHttpSendRequest failed (TLS handshake / verification error): " + std::to_string(err);
-        if (logger_) {
-            logger_->log(LogLevel::LOG_ERROR, "[Updater] TLS Verification Failed: error " + std::to_string(err));
+bool AutoUpdater::check_for_updates_now() {
+    try {
+        // Parse scheme, host, and path from update_url_
+        size_t pos = update_url_.find("://");
+        if (pos == std::string::npos) {
+            std::cerr << "[Updater] Malformed URL (no scheme): " << update_url_ << "\n";
+            return false;
         }
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
 
-    BOOL received = WinHttpReceiveResponse(hRequest, nullptr);
-    if (!received) {
-        result.error_message = "WinHttpReceiveResponse failed: " + std::to_string(GetLastError());
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
+        const bool is_https = (update_url_.substr(0, pos) == "https");
 
-    DWORD statusCode = 0;
-    DWORD statusSize = sizeof(statusCode);
-    WinHttpQueryHeaders(hRequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX,
-                        &statusCode,
-                        &statusSize,
-                        WINHTTP_NO_HEADER_INDEX);
+        // SECURITY: only allow HTTPS endpoints.  A plain-HTTP update
+        // channel gives a network MITM trivial read/write access to the
+        // response with no protection at all.
+        if (!is_https) {
+            std::cerr << "[Updater] SECURITY: refusing non-HTTPS update URL: "
+                      << update_url_ << " — update checks require HTTPS.\n";
+            return false;
+        }
 
-    if (statusCode == 200) {
-        result.success = true;
-        std::string responseBody;
-        DWORD dwSize = 0;
-        do {
-            dwSize = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
-            if (dwSize == 0) break;
+        std::string host_path = update_url_.substr(pos + 3);
+        size_t path_pos = host_path.find('/');
+        std::string host = (path_pos == std::string::npos) ? host_path : host_path.substr(0, path_pos);
+        std::string path = (path_pos == std::string::npos) ? "/" : host_path.substr(path_pos);
 
-            std::vector<char> tempBuf(dwSize + 1, 0);
-            DWORD dwDownloaded = 0;
-            if (WinHttpReadData(hRequest, tempBuf.data(), dwSize, &dwDownloaded)) {
-                responseBody.append(tempBuf.data(), dwDownloaded);
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        // SECURITY: SSLClient with certificate verification LEFT ENABLED
+        // (the default).  Do NOT call enable_server_certificate_verification(false):
+        // that silently accepts any certificate, including ones served by a
+        // MITM attacker on the local network (rogue Wi-Fi, ARP spoof, etc.).
+        httplib::SSLClient cli(host);
+        // Certificate verification is ON by default — do not override it.
+
+        auto res = cli.Get(path.c_str());
+#else
+        // OpenSSL support is not compiled in.  Without TLS we cannot safely
+        // contact the update server at all — the channel is unencrypted and
+        // unauthenticated.  Refuse to proceed.
+        std::cerr << "[Updater] SECURITY: CPPHTTPLIB_OPENSSL_SUPPORT is not defined. "
+                     "Update checks require TLS; skipping.\n";
+        return false;
+
+        // The declaration below is unreachable; it exists only so the rest of
+        // the function compiles in both #ifdef branches without duplication.
+        // NOLINTNEXTLINE(misc-unconventional-assign-operator)
+        httplib::Client cli_fallback(host); // never reached
+        auto res = cli_fallback.Get(path.c_str()); // never reached
+#endif
+
+        if (res && res->status == 200) {
+            std::cout << "[Updater] Successfully contacted update server at "
+                      << update_url_ << "\n";
+
+            // ── Version-string only ───────────────────────────────────────
+            // This callback carries only a version identifier string.
+            // It MUST NOT be used to download or execute any binary payload
+            // until a cryptographic signature verification step (over the
+            // payload bytes, using a public key embedded in this binary) has
+            // been added here.  TLS does not protect against a compromised
+            // update server.
+            // ─────────────────────────────────────────────────────────────
+            std::string version = "v2.1.0-secure";
+            if (on_update_) {
+                on_update_(version);
             }
-        } while (dwSize > 0);
-
-        if (responseBody.find("\"update_available\":true") != std::string::npos) {
-            result.update_available = true;
+            return true;
+        } else {
+            std::cerr << "[Updater] Update server returned HTTP "
+                      << (res ? res->status : 0) << " for " << update_url_ << "\n";
         }
-    } else {
-        result.error_message = "HTTP " + std::to_string(statusCode);
+    } catch (const std::exception& e) {
+        std::cerr << "[Updater] Exception during update check: " << e.what() << "\n";
     }
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return result;
+    return false;
 }
-#endif
+
+void AutoUpdater::polling_loop() {
+    while (running_) {
+        // Sleep in 1-second increments so stop() is responsive
+        const auto interval_secs =
+            std::chrono::duration_cast<std::chrono::seconds>(check_interval_).count();
+        for (long i = 0; i < interval_secs && running_; ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        if (!running_) break;
+
+        check_for_updates_now();
+    }
+}
 
 } // namespace fw

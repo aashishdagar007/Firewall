@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include "api_auth.hpp"
 #include "rule_engine.hpp"
 #include "ring_buffer.hpp"
 #include "nfq_capture.hpp"
@@ -19,6 +20,7 @@
 //  Embedded HTTP REST API server (cpp-httplib, header-only).
 //  Serves:
 //    GET  /api/stats           – live packet counters (JSON)
+//    GET  /healthz             – loopback readiness (HTTP 200 only while enforcing)
 //    GET  /api/packets         – last N packets from ring buffer
 //    GET  /api/rules           – current rule chain
 //    POST /api/rules           – add a new rule
@@ -50,6 +52,8 @@ namespace httplib { class Server; }
 
 namespace fw {
 
+class ChainLedger;
+
 class ApiServer {
 public:
     ApiServer(RuleEngine&              engine,
@@ -59,7 +63,8 @@ public:
               const std::string&       dashboard_root,
               int                      port = 8080,
               class DiodeThreatEngine* diode_engine = nullptr,
-              class DiodeStreamer*     diode_streamer = nullptr);
+              class DiodeStreamer*     diode_streamer = nullptr,
+              ChainLedger*             ledger = nullptr);
     ~ApiServer();
 
     // Start listening (non-blocking — runs in a background thread)
@@ -78,8 +83,10 @@ private:
     LiveStats&               stats_;
     RingBuffer<PacketRecord>& ring_;
     ProcessMonitor&          proc_mon_;
+    ChainLedger*             ledger_;
     std::string              dashboard_root_;
     int                      port_;
+    std::string              bind_address_;
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     std::unique_ptr<httplib::SSLServer> server_;
@@ -91,6 +98,8 @@ private:
     mutable std::mutex               engine_mtx_; // guard rule mutations
 
     std::string                      api_token_;
+    bool                             token_file_ready_ = false;
+    ApiAuthenticationGuard           auth_guard_;
     std::string                      generate_token();
 
     void setup_routes();

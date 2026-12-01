@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "types.hpp"
 #include "rule_engine.hpp"
 #include <string>

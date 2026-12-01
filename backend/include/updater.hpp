@@ -1,57 +1,36 @@
 #pragma once
-
 #include <string>
-#include <vector>
+#include <thread>
+#include <atomic>
 #include <functional>
-#include <cstdint>
+#include <chrono>
 
 namespace fw {
 
-class Logger;
-
-// ──────────────────────────────────────────────────────────────
-//  updater.hpp  –  Secure Update & Threat-Intel Client
-//
-//  Security Guarantees:
-//    1. Strict TLS verification (system root trust store + hostname check).
-//    2. No insecure flags (all WINHTTP_OPTION_SECURITY_FLAGS bypasses cleared).
-//    3. Optional certificate / public-key SHA-256 fingerprint pinning.
-//    4. API keys resolved exclusively via environment variables or
-//       DPAPI-encrypted blob (never hardcoded in binary).
-// ──────────────────────────────────────────────────────────────
-
-struct UpdateCheckResult {
-    bool        success = false;
-    bool        update_available = false;
-    std::string new_version;
-    std::string download_url;
-    std::string sha256_hash;
-    std::string error_message;
-};
-
-class Updater {
+class AutoUpdater {
 public:
-    Updater(Logger* logger,
-            const std::string& update_host = "update.aegix-firewall.internal",
-            uint16_t port = 443,
-            const std::string& pinned_sha256 = "");
+    AutoUpdater(const std::string& update_url, std::chrono::hours check_interval = std::chrono::hours(24));
+    ~AutoUpdater();
 
-    // Securely retrieve API / threat-intel key from env var or DPAPI
-    static std::string get_secure_credential(const std::string& env_var_name,
-                                             const std::vector<uint8_t>& dpapi_blob = {});
+    // Start background polling thread
+    void start();
+    void stop();
 
-    // Perform authenticated HTTPS check for updates with strict TLS verification
-    UpdateCheckResult check_for_updates(const std::string& current_version);
+    // Set callback invoked when an update is successfully found and "downloaded"
+    void set_on_update_callback(std::function<void(const std::string& version)> cb);
+
+    // Force an immediate update check (blocking)
+    bool check_for_updates_now();
 
 private:
-    Logger*     logger_;
-    std::string update_host_;
-    uint16_t    port_;
-    std::string pinned_sha256_;
+    std::string update_url_;
+    std::chrono::hours check_interval_;
+    
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    std::function<void(const std::string&)> on_update_;
 
-#ifdef _WIN32
-    UpdateCheckResult check_winhttp(const std::string& current_version, const std::string& api_key);
-#endif
+    void polling_loop();
 };
 
 } // namespace fw
