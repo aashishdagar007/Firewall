@@ -1,4 +1,4 @@
-﻿#include "platform.hpp"       // MUST be first — pulls in winsock2.h on Windows
+#include "platform.hpp"       // MUST be first — pulls in winsock2.h on Windows
 #include "shared/messages.h"
 #include "nfq_capture.hpp"
 #include "rule_engine.hpp"
