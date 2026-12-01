@@ -101,7 +101,7 @@ void ApiServer::setup_routes() {
   auto cors = [](httplib::Response &res) {
     res.set_header("Access-Control-Allow-Origin", "*");
     res.set_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type");
+    res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
   };
 
   // Preflight and Authorization middleware

@@ -122,6 +122,12 @@ public:
         // 2. Fall back to local file
         if (json.empty()) {
             json = read_local_file(local_config_);
+            if (json.empty()) {
+                json = read_local_file("config/cloud_config.json");
+            }
+            if (json.empty()) {
+                json = read_local_file("backend/config/cloud_config.json");
+            }
         }
 
         if (json.empty()) return false;

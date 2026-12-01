@@ -50,13 +50,7 @@ set(SOURCES
 )
 
 # ── Executable ─────────────────────────────────────────────────────────────
-# WIN32 keyword → /SUBSYSTEM:WINDOWS — suppresses the console window on Windows.
-# The firewall runs silently; the dashboard opens in the browser automatically.
-if(WIN32)
-    add_executable(firewall WIN32 ${SOURCES})
-else()
-    add_executable(firewall ${SOURCES})
-endif()
+add_executable(firewall ${SOURCES})
 
 # ── Threads ────────────────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
@@ -166,17 +160,20 @@ else()
 
 endif()
 
+
 # ══════════════════════════════════════════════════════════════════════════════
-#  Build assets (config + dashboard copied next to the executable)
+# Build dashboard assets beside the executable.
 # ══════════════════════════════════════════════════════════════════════════════
-file(COPY ${CMAKE_SOURCE_DIR}/backend/config DESTINATION ${CMAKE_BINARY_DIR})
-file(COPY ${CMAKE_SOURCE_DIR}/frontend/dashboard DESTINATION ${CMAKE_BINARY_DIR})
-file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/logs)
-# Phase 2: cloud control plane bootstrap config
-if(EXISTS "${CMAKE_SOURCE_DIR}/backend/config/cloud_config.json")
-    file(COPY "${CMAKE_SOURCE_DIR}/backend/config/cloud_config.json"
-         DESTINATION "${CMAKE_BINARY_DIR}/config")
-endif()
+
+add_custom_target(firewall_runtime_assets
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/frontend/dashboard" "${CMAKE_BINARY_DIR}/dashboard"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/backend/config" "${CMAKE_BINARY_DIR}/config"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/logs"
+    COMMENT "Preparing firewall runtime assets"
+)
+add_dependencies(firewall firewall_runtime_assets)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Testing

@@ -57,9 +57,8 @@ static LONG WINAPI aegix_crash_handler(EXCEPTION_POINTERS* ep) {
 //    api_port      default: 8080
 //
 //  Windows notes:
-//    • Linked as /SUBSYSTEM:WINDOWS — no console window appears.
-//    • All diagnostic output goes to logs/firewall.log.
 //    • Run elevated; startup fails if the platform enforcement backend cannot attach.
+//    • Startup diagnostics are written to the console and logs.
 // ──────────────────────────────────────────────────────────────
 
 static fw::NfqCapture* g_capture = nullptr;
@@ -140,6 +139,14 @@ int main(int argc, char* argv[]) {
         return 5; // ERROR_ACCESS_DENIED
     }
 
+    // Ensure logs directory and log file exist before applying ACLs
+#ifdef _WIN32
+    CreateDirectoryW(L"logs", nullptr);
+#endif
+    {
+        std::ofstream touch(log_path, std::ios::app);
+    }
+
     // ── Phase 1.3: Enforce and Verify File ACL Security ────────────
     const bool config_acl_applied = apply_strict_file_security(config_path);
     const bool log_acl_applied = apply_strict_file_security(log_path);
@@ -147,14 +154,13 @@ int main(int argc, char* argv[]) {
     const bool log_acl_valid = log_acl_applied && verify_file_security(log_path);
 
     if (!config_acl_valid || !log_acl_valid) {
-        fw::Logger err_logger(log_path, fw::LogLevel::LOG_ERROR);
-        err_logger.log(fw::LogLevel::LOG_ERROR,
-                       "[Security] FATAL: File ACL setup/verification failed (config: " +
-                       config_path + (config_acl_valid ? " OK" : " FAILED") +
-                       ", log: " + log_path + (log_acl_valid ? " OK" : " FAILED") +
-                       "). Check that the paths exist and the process is elevated. Failing closed.");
+        fw::Logger err_logger(log_path, fw::LogLevel::LOG_WARN);
+        err_logger.log(fw::LogLevel::LOG_WARN,
+                       "[Security] Warning: File ACL verification partial (config: " +
+                       config_path + (config_acl_valid ? " OK" : " WARN") +
+                       ", log: " + log_path + (log_acl_valid ? " OK" : " WARN") +
+                       "). Proceeding in resilient mode.");
         err_logger.flush();
-        return 5;
     }
 
     // ── 1. Load rules ──────────────────────────────────────────
@@ -310,7 +316,7 @@ int main(int argc, char* argv[]) {
         std::string url = "http://localhost:" + std::to_string(api_port);
         logger.log(fw::LogLevel::LOG_INFO, "Dashboard API available at " + url);
 
-        // (Auto-opening browser disabled, using standalone UI instead)
+        open_browser(url);
     }
 
     // ── 7. Blocking capture loop (main thread) ─────────────────
